@@ -193,7 +193,7 @@ export async function startQa(engine, project, name, {limit = 4, llm, parallel =
   const deploy = env.services.web.deploys?.find(d => d.status === "success");
   const start = Date.now();
   const run = {id:randomBytes(4).toString("hex"),env:name,commit:deploy?.sha,deployment:deploy?.id,
-    startedAt:new Date(start).toISOString(),status:"planning",scenarios:[]};
+    startedAt:new Date(start).toISOString(),status:"planning",plannerLog:[],scenarios:[]};
   env.qaRuns = [run,...(env.qaRuns || []).slice(0,9)];
   const save = () => {
     if (deploy) deploy.qaStatus = run.status;
@@ -202,8 +202,11 @@ export async function startQa(engine, project, name, {limit = 4, llm, parallel =
   save();
   try {
     const context = await contextFor(env, query => engine.sql(project,name,"postgres",query));
-    const plan = await planScenarios(context,{limit,llm:process.env.SPUR_QA_LLM === "0" ? null : llm});
+    const plan = await planScenarios(context,{limit,llm:process.env.SPUR_QA_LLM === "0" ? null : llm,
+      onAttempt(line) { run.plannerLog.push(line); save(); },
+    });
     run.planner = plan.planner;
+    if (plan.fallbackReason) run.fallbackReason = plan.fallbackReason;
     const slots = Math.min(await engine.availableSlots(),env.relay ? demoAvailable(projects) : Infinity);
     parallel = qaParallelism(env, slots, parallel, plan.scenarios.length);
     if (parallel < 1) throw Error("Sandbox capacity: no room for a QA fork");

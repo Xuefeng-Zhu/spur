@@ -76,6 +76,11 @@ export function QA({ env, allowed, submit }) {
         {running ? <Loader2 className="animate-spin" size={15}/> : <Play size={15}/>} Run QA
       </button>
     </div>
+    {run?.fallbackReason && <p className="qa-meta">planner fell back: {run.fallbackReason}</p>}
+    {run?.plannerLog?.length > 0 && <details>
+      <summary>Planner log</summary>
+      <pre>{run.plannerLog.join("\n")}</pre>
+    </details>}
     {(error || run?.reason) && <p className="field-error" role="alert">{error || run.reason}</p>}
     <div className="qa-grid">{run?.scenarios.map(item => <Scenario key={item.fork} item={item}/>)}</div>
   </section>;
