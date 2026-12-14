@@ -1,0 +1,9 @@
+@import "tailwindcss";
+body { font-family: Inter, ui-sans-serif, system-ui, sans-serif; }
+.dotted { background-image: radial-gradient(rgba(255,255,255,0.07) 1px, transparent 1px); background-size: 22px 22px; }
+@layer components {
+  .btn-primary { @apply inline-flex items-center gap-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 px-3 py-1.5 text-sm font-medium; }
+  .btn-fork { @apply inline-flex items-center gap-1.5 rounded-lg border border-violet-400/50 bg-violet-500/10 hover:bg-violet-500/25 px-3 py-1.5 text-sm font-medium text-violet-100; }
+  .btn-ghost { @apply inline-flex items-center gap-1.5 rounded-lg hover:bg-white/10 px-2 py-1.5 text-sm text-zinc-300; }
+  .input { @apply rounded-lg bg-black/30 border border-white/10 px-3 py-2 text-sm outline-none focus:border-violet-400; }
+}

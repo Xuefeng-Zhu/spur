@@ -1,0 +1,67 @@
+import express from "express";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import * as S from "./engine.js";
+
+const app = express();
+app.use(express.json({ limit: "1mb" }));
+const root = path.dirname(fileURLToPath(import.meta.url));
+
+// fire-and-forget long jobs; progress flows over SSE
+function job(res, fn) {
+  fn().catch((e) => console.error(e.message));
+  res.json({ ok: true });
+}
+
+app.get("/api/state", (req, res) => res.json(S.publicState()));
+app.post("/api/projects", (req, res) => res.json(S.createProject(req.body.name)));
+app.delete("/api/projects/:p", (req, res) => job(res, () => S.deleteProject(req.params.p)));
+app.post("/api/projects/:p/envs/:e/postgres", (req, res) => job(res, () => S.addPostgres(req.params.p, req.params.e, req.body.name || "postgres")));
+app.post("/api/projects/:p/envs/:e/services", (req, res) => {
+  const { name, repo, branch, rootDir, dir } = req.body;
+  job(res, () => S.deployApp(req.params.p, req.params.e, name || "web", repo ? { repo, branch, rootDir } : { dir }));
+});
+app.post("/api/projects/:p/envs/:e/services/:s/redeploy", (req, res) => job(res, () => S.deployApp(req.params.p, req.params.e, req.params.s)));
+app.post("/api/projects/:p/envs/:e/services/:s/vars", (req, res) => job(res, () => S.setVars(req.params.p, req.params.e, req.params.s, req.body.vars || {})));
+app.get("/api/projects/:p/envs/:e/services/:s/runtime-logs", async (req, res) => {
+  try {
+    res.type("text").send(await S.serviceLogs(req.params.p, req.params.e, req.params.s, 150));
+  } catch (e) {
+    res.status(500).send(e.message);
+  }
+});
+app.post("/api/projects/:p/envs/:e/services/:s/sql", async (req, res) => {
+  try {
+    res.json(await S.sql(req.params.p, req.params.e, req.params.s, req.body.query));
+  } catch (e) {
+    res.status(500).json({ ok: false, output: e.message });
+  }
+});
+app.post("/api/projects/:p/envs/:e/fork", (req, res) =>
+  job(res, () => S.forkEnv(req.params.p, req.params.e, req.body.name, { branch: req.body.branch || undefined }))
+);
+app.delete("/api/projects/:p/envs/:e", (req, res) => job(res, () => S.deleteEnv(req.params.p, req.params.e)));
+app.post("/api/refresh", async (req, res) => res.json(await S.refreshStatus()));
+
+app.get("/api/events", (req, res) => {
+  res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+  const send = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+  send("state", S.publicState());
+  const onState = (s) => send("state", s);
+  const onLog = (l) => send("log", l);
+  S.bus.on("state", onState);
+  S.bus.on("log", onLog);
+  const ping = setInterval(() => res.write(": ping\n\n"), 15000);
+  req.on("close", () => {
+    clearInterval(ping);
+    S.bus.off("state", onState);
+    S.bus.off("log", onLog);
+  });
+});
+
+app.use(express.static(path.join(root, "../web/dist")));
+app.get("*", (req, res) => res.sendFile(path.join(root, "../web/dist/index.html")));
+
+const port = process.env.PORT || 4400;
+app.listen(port, () => console.log(`Spur dashboard → http://localhost:${port}`));
+setInterval(() => S.refreshStatus().catch(() => {}), 20000);
