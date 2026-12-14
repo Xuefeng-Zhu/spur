@@ -4,9 +4,15 @@ Spur is a Railway-style PaaS built on Archil. Deploy a web app and PostgreSQL fr
 
 ## Live demo
 
-[Open the read-only Spur dashboard](https://4400-agrhlpa45f275dcilyh2k6fsuq.prod-aws-us-east-1-green.archil.app) and switch between `production` and `pr-1`. The preview was live in 9.4s when recorded. Green dots reflect HTTPS checks of each guestbook homepage. Open **postgres → Data** to query live notes with a single SELECT (200 rows, 3s timeout).
+[Open Spur](https://4400-agrhlpa45f275dcilyh2k6fsuq.prod-aws-us-east-1-green.archil.app) and choose **production → Fork environment**. Enter a name and Spur adds the `demo-` prefix. Our public `demo-test` run reached HTTP readiness in **9.6 seconds**.
 
-To refresh the recorded service details and logs from the configured checkout, run `source devenv.sh && node scripts/snapshot-demo.mjs && npm --prefix web run build && node scripts/host-demo.mjs`. See [STATUS.md](STATUS.md) for verification.
+1. Open **postgres → Data** in your preview. Run the default SELECT to see inherited notes.
+2. Choose **Use sample INSERT** and **Run query**. Open **web → Open** to see the new note. Check production Data to verify isolation.
+3. Edit **web → Variables → BANNER**, redeploy the guestbook, then choose **Delete environment**.
+
+Use synthetic data only. Previews are shared publicly and anyone can edit or delete them. There are three slots, three forks per IP per hour and a 30-minute lifetime. The dashboard protects production and pr-1 from writes. Their separate guestbook forms still accept notes.
+
+The local worker forks Postgres and deploys the trusted guestbook to a clean web sandbox so the dashboard service and relay credentials stay out of previews. If the worker disconnects, the dashboard switches to read-only access to production and pr-1. See [operations and verification](STATUS.md).
 
 ## Why Archil
 
@@ -87,4 +93,4 @@ The two sandbox forks run concurrently. The preview inherited existing notes, an
 
 - Archil Free allows five concurrent sandboxes. A web service and Postgres take two slots per environment. A fork needs room for both preview sandboxes. [Archil pricing and limits](https://archil.com/pricing)
 - Deploys and forks are triggered manually. Git webhooks and automatic pull request previews are pending.
-- The dashboard and SQL endpoint are for a trusted local operator. Spur stores control-plane state on disk and has no dashboard authentication.
+- The full operator dashboard and SQL endpoint bind to loopback by default and are for a trusted local operator. Spur stores control-plane state on disk and has no dashboard authentication.

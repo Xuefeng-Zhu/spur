@@ -1,5 +1,5 @@
 import { mkdir, writeFile } from "node:fs/promises";
-import { listProjects, serviceLogs } from "../src/engine.js";
+import { listProjects, serviceLogs, databaseHost } from "../src/engine.js";
 
 // Keep only known startup and maintenance messages. Arbitrary log lines
 // (including SQL errors, requests and environment dumps) stay private.
@@ -13,7 +13,8 @@ async function capture() {
     const { forkedFrom, forkSeconds, readySeconds, services } = project.envs[name];
     const env = envs[name] = { name, forkedFrom, forkSeconds, readySeconds, services: {} };
     for (const key of ["web", "postgres"]) {
-      const { type, url, host, deployedAt, forkSeconds, deploys } = services[key];
+      const { type, url, deployedAt, forkSeconds, deploys } = services[key];
+      const host = key === "postgres" ? databaseHost("guestbook", name) : undefined;
       if (!/^\d+-[a-z0-9.-]+\.archil\.app$/.test(url || host)) throw Error();
       const tail = await serviceLogs("guestbook", name, key, 150);
       const logs = tail.split(/\r?\n/).map(line =>

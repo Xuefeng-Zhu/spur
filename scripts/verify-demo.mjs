@@ -19,6 +19,8 @@ assert(assets.length >= 2);
 for (const [, asset] of assets) await check(asset);
 const state = JSON.parse(await check("/api/state"));
 assert(state.demo);
+assert(!/"(?:host|sandboxId|password)"\s*:/.test(JSON.stringify(state)));
+await check("/api/relay/poll", "POST", 401);
 const project = "/api/projects/guestbook";
 const envs = JSON.parse(await check("/api/refresh", "POST")).projects.guestbook.envs;
 assert.equal(envs["pr-1"].readySeconds, 9.4);
@@ -36,7 +38,7 @@ for (const name of ["production", "pr-1"]) {
     await check(sql, "POST", 403, query);
   }
   for (const route of ["/fork", "/services", "/postgres", "/services/web/redeploy", "/services/web/vars"]) {
-    assert((await check(path + route, "POST", 403)).includes("spur fork"));
+    await check(path + route, "POST", 403);
   }
   await check(path, "DELETE", 403);
   console.log(name, "health, logs, SELECT and read-only checks passed");

@@ -27,19 +27,29 @@ li{list-style:none;padding:12px;margin:8px 0;background:#1a1b30;border-radius:10
 </body></html>`;
 }
 
+let writes = 0;
+setInterval(() => { writes = 0; }, 60_000).unref();
 http.createServer(async (req, res) => {
   try {
     if (req.method === "POST") {
-      let body = "";
-      for await (const c of req) body += c;
+      if (++writes > 60) return res.writeHead(429).end("Try again shortly");
+      const chunks = [];
+      let size = 0;
+      for await (const c of req) {
+        if ((size += c.length) > 4096) return res.writeHead(413).end("Note too large");
+        chunks.push(c);
+      }
+      const body = Buffer.concat(chunks).toString();
       const f = new URLSearchParams(body);
+      if (!f.get("name") || !f.get("body")) return res.writeHead(400).end("Missing name or note");
       await pool.query("INSERT INTO notes (name, body) VALUES ($1, $2)", [f.get("name").slice(0, 40), f.get("body").slice(0, 280)]);
       res.writeHead(303, { location: "/" }).end();
       return;
     }
     if (req.url === "/health") return res.end("ok");
-    res.writeHead(200, { "content-type": "text/html" }).end(await page());
+    const html = await page();
+    res.writeHead(200, { "content-type": "text/html" }).end(html);
   } catch (e) {
-    res.writeHead(500).end(String(e));
+    res.writeHead(500).end("Guestbook unavailable");
   }
 }).listen(process.env.PORT || 8080, () => console.log(`guestbook (${ENV}) on :${process.env.PORT || 8080}`));

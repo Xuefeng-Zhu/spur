@@ -1,6 +1,6 @@
-import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { sandboxOf, closeTransport, listProjects, sql } from "../src/engine.js";
+import { sandboxOf, closeTransport, listProjects } from "../src/engine.js";
 
 const sandboxId = "01a275bc-1ce9-75fe-8c48-5e0fa578b2a4";
 const dir = "/opt/spur-demo";
@@ -18,7 +18,7 @@ async function host() {
     if (sb.status !== "running") throw Error();
     stage = "uploading dashboard";
     const archive = execFileSync("tar", ["czf", "-", "src/server.js", "src/demo.js",
-      "src/demo-query.js", "demo/state.json", "demo/package.json", "web/dist"]);
+      "src/demo-query.js", "src/relay.js", "src/policy.js", "demo/state.json", "demo/package.json", "web/dist"]);
     await run(`mkdir -p ${dir}`);
     await sb.files.uploadFile(archive, dir + "/upload.tgz");
     stage = "installing demo dependencies";
@@ -27,32 +27,25 @@ tar xzf upload.tgz
 mv demo/package.json .
 npm install --omit=dev --ignore-scripts --no-audit --no-fund`);
 
-    const existing = await run(`archil services list | node -e '
-      const services = JSON.parse(require("fs").readFileSync(0));
-      console.log(services.some(s => s.name === "spur-demo"));
-    '`);
-    if (existing.trim() === "true") {
-      stage = "restarting demo";
-      await run("archil services restart spur-demo");
-    } else {
-      const secrets = {};
-      for (const [name, variable] of [["production", "DEMO_PRODUCTION"], ["pr-1", "DEMO_PREVIEW"]]) {
-        stage = "provisioning reader for " + name;
-        secrets[variable] = randomBytes(32).toString("hex");
-        const result = await sql("guestbook", name, "postgres", `
-          BEGIN;
-          CREATE ROLE spur_demo_reader LOGIN CONNECTION LIMIT 5 PASSWORD '${secrets[variable]}';
-          ALTER ROLE spur_demo_reader SET default_transaction_read_only = on;
-          GRANT SELECT ON public.notes TO spur_demo_reader;
-          COMMIT;`);
-        if (!result.ok) throw Error();
-      }
-      stage = "creating demo service";
-      await run(`archil services create spur-demo --dir ${dir} --tcp-port 4400 \
-        --env SPUR_DEMO=1 --env PORT=4400 --env NODE_ENV=production \
-        --env "DEMO_PRODUCTION=$DEMO_PRODUCTION" --env "DEMO_PREVIEW=$DEMO_PREVIEW" \
-        -- node src/server.js`, secrets);
-    }
+    stage = "configuring relay";
+    const token = readFileSync(".spur/relay-token", "utf8").trim();
+    if (!/^[a-f0-9]{64}$/.test(token)) throw Error();
+    // Reuse the reader credentials entirely inside the existing sandbox.
+    // No service definitions or command output go to the deployment log.
+    await run(`node <<'NODE'
+const {execFileSync} = require("node:child_process");
+const service = (...args) => execFileSync("archil", ["services", ...args], {stdio:["ignore","pipe","pipe"]});
+const current = JSON.parse(service("list")).find(s => s.name === "spur-demo");
+if (!current?.env.DEMO_PRODUCTION || !current.env.DEMO_PREVIEW) process.exit(1);
+const create = env => service("create", "spur-demo", "--dir", "${dir}", "--tcp-port", "4400",
+  ...Object.entries(env).flatMap(([key,value]) => ["--env", key + "=" + value]), "--", "node", "src/server.js");
+if (current.env.SPUR_RELAY_TOKEN === process.env.RELAY) service("restart","spur-demo");
+else {
+  service("delete","spur-demo");
+  try { create({...current.env, SPUR_RELAY_TOKEN: process.env.RELAY}); }
+  catch { create(current.env); process.exit(1); }
+}
+NODE`, { RELAY: token });
     stage = "checking demo";
     await run("curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://localhost:4400/api/state >/dev/null");
     stage = "exposing dashboard";

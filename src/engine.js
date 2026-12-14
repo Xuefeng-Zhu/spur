@@ -48,6 +48,7 @@ export async function withStateWrite(fn) {
     throw err;
   }
   try {
+    writeFileSync(path.join(LOCK_DIR, "owner"), String(process.pid));
     readState();
     writing = true;
     return await fn();
@@ -72,8 +73,11 @@ function save() {
 }
 export function publicState() {
   readState();
-  // never ship passwords to the browser
-  return JSON.parse(JSON.stringify(state, (k, v) => (k === "password" ? undefined : v)));
+  return JSON.parse(JSON.stringify(state, (k, v) => {
+    if (["password", "host", "logs", "error"].includes(k)) return undefined;
+    if (k === "vars") return Object.fromEntries(Object.keys(v).map(key => [key, "••••"]));
+    return v;
+  }));
 }
 const slug = (s) => s.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-|-$/g, "").slice(0, 30);
 const id = () => randomBytes(4).toString("hex");
@@ -135,8 +139,17 @@ function log(ctx, line) {
     svc.logs.push(entry);
     if (svc.logs.length > 400) svc.logs.splice(0, svc.logs.length - 400);
   }
-  bus.emit("log", entry);
+  bus.emit("log", { ...entry, line: redact(line, state.projects[project]?.envs[env]?.services) });
 }
+function redact(text, services) {
+  for (const svc of Object.values(services || {})) {
+    for (const value of [svc.host, svc.password, ...Object.values(svc.vars || {})]) {
+      if (value) text = text.replaceAll(value, "[redacted]");
+    }
+  }
+  return text;
+}
+
 async function run(sb, ctx, cmd, opts = {}) {
   log(ctx, `$ ${opts.label || cmd}`);
   let buf = "";
@@ -166,6 +179,10 @@ export function createProject(name) {
   save();
   return state.projects[p];
 }
+export function databaseHost(p, e) {
+  return dbFor(getEnv(p, e))?.host;
+}
+
 export function listProjects() {
   return publicState().projects;
 }
@@ -369,16 +386,18 @@ async function uploadSource(sb, ctx, src) {
     await run(sb, ctx, "mkdir -p /app && find /app -mindepth 1 -maxdepth 1 ! -name node_modules -exec rm -rf {} + && tar -xzf /tmp/src.tgz -C /app && echo unpacked", { label: "unpack source" });
   } else if (src.repo) {
     const branch = src.branch || "main";
-    const sub = src.rootDir ? `/${src.rootDir}` : "";
+    if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/.test(src.repo)) throw Error("Expected a GitHub HTTPS repository");
     await run(
       sb,
       ctx,
       `set -e
-rm -rf /tmp/repo && git clone --depth 1 --branch "${branch}" "${src.repo}" /tmp/repo
+rm -rf /tmp/repo && git clone --depth 1 --branch "$BRANCH" -- "$REPO" /tmp/repo
+sub=$(realpath -e -- "/tmp/repo/$SUBDIR")
+case "$sub/" in /tmp/repo/*) ;; *) exit 1 ;; esac
 mkdir -p /app && find /app -mindepth 1 -maxdepth 1 ! -name node_modules -exec rm -rf {} +
-cp -a /tmp/repo${sub}/. /app/ && rm -rf /app/.git
+cp -a "$sub/." /app/ && rm -rf /app/.git
 echo "checked out $(git -C /tmp/repo rev-parse --short HEAD)"`,
-      { label: `git clone ${describeSource(src)}` }
+      { label: "git clone", env: { BRANCH: branch, REPO: src.repo, SUBDIR: src.rootDir || "." } }
     );
   } else throw new Error("no source");
 }
@@ -388,7 +407,7 @@ async function wire(sb, ctx, p, e, svc) {
   const db = dbFor(env);
   const vars = resolvedVars(p, e, svc);
   await sb.files.uploadFile(Buffer.from(envFile(vars)), "/app/.spur.env");
-  let cmd = "";
+  let cmd = "set -e\n";
   if (db) cmd += tunnelCmd(db.host) + "\n";
   cmd += `archil services delete web >/dev/null 2>&1 || true
 archil services create web --tcp-port ${APP_PORT} -- bash -c '${START.replace(/'/g, `'\\''`)}' >/dev/null
@@ -400,10 +419,10 @@ async function healthcheck(sb, ctx) {
   const res = await run(
     sb,
     ctx,
-    `for i in $(seq 1 60); do c=$(curl -s -o /dev/null -w '%{http_code}' localhost:${APP_PORT}/ || true); if [ "$c" != "000" ]; then echo "healthcheck: HTTP $c"; exit 0; fi; sleep 1; done; archil services logs web | tail -30; exit 1`,
+    `for i in $(seq 1 60); do c=$(curl --max-time 3 -s -o /dev/null -w '%{http_code}' localhost:${APP_PORT}/ || true); case "$c" in 2[0-9][0-9]) echo "healthcheck: HTTP $c"; exit 0 ;; esac; sleep 1; done; archil services logs web | tail -30; exit 1`,
     { label: "healthcheck", allowFail: true }
   );
-  if (res.exitCode !== 0) throw new Error("app did not start listening on $PORT");
+  if (res.exitCode !== 0) throw new Error("app did not return HTTP 2xx");
   return sb.exposePort(APP_PORT);
 }
 
@@ -421,7 +440,9 @@ export async function setVars(p, e, name, vars) {
   if (svc.sandboxId && svc.status === "running") {
     const sb = await readySandbox(svc);
     try {
-      await wire(sb, { project: p, env: e, service: name, deployId: id() }, p, e, svc);
+      const ctx = { project: p, env: e, service: name, deployId: id() };
+      await wire(sb, ctx, p, e, svc);
+      if (getEnv(p, e).relay) await healthcheck(sb, ctx);
     } finally {
       await closeTransport(sb);
     }
@@ -436,11 +457,7 @@ export async function serviceLogs(p, e, name, lines = 100) {
   const unit = svc.type === "postgres" ? "postgres" : "web";
   try {
     const res = await sb.exec(`archil services logs ${unit} 2>&1 | tail -${lines}`, { timeoutSeconds: 30 });
-    let output = res.stdout || "";
-    for (const db of Object.values(services).filter((service) => service.type === "postgres" && service.password)) {
-      output = output.replaceAll(db.password, "[redacted]");
-    }
-    return output;
+    return redact(res.stdout || "", services);
   } finally {
     await closeTransport(sb);
   }
@@ -458,7 +475,7 @@ export async function forkEnv(p, from, to, opts = {}) {
   }
   await assertCapacity(services.length);
   const t0 = Date.now();
-  const env = (proj.envs[e] = { name: e, forkedFrom: from, createdAt: now(), status: "forking", services: {} });
+  const env = (proj.envs[e] = { name: e, relay: opts.relay || undefined, forkedFrom: from, createdAt: now(), status: "forking", services: {} });
   save();
   const ctxFor = (s) => ({ project: p, env: e, service: s, deployId: id() });
   const children = [];
@@ -476,7 +493,13 @@ export async function forkEnv(p, from, to, opts = {}) {
       copy.status = "forking";
       env.services[s.name] = copy;
       const ts = Date.now();
-      const sb = await (await sandboxOf(s)).fork({
+      // A production web clone would inherit the dashboard, its secrets and
+      // a running tunnel to the parent. Public forks start with clean compute.
+      const clean = opts.relay && s.type === "app";
+      const sb = clean ? await archil.createSandbox({
+        name: sandboxName(p, e, s.name), baseImage: APP_IMAGE, vcpuCount: 2, memSizeMiB: 4096,
+        labels: { spur: "1", project: p, env: e, service: s.name },
+      }) : await (await sandboxOf(s)).fork({
         name: sandboxName(p, e, s.name),
         labels: { spur: "1", project: p, env: e, service: s.name, forkedFrom: from },
         wait: false,
@@ -490,6 +513,24 @@ export async function forkEnv(p, from, to, opts = {}) {
       }
       if (sb.status !== "running") throw new Error(`${s.name} fork is ${sb.status}`);
       copy.forkSeconds = +((Date.now() - ts) / 1000).toFixed(1);
+      if (clean) {
+        copy.vars = src.relay && s.vars?.BANNER ? { BANNER: s.vars.BANNER } : {};
+        delete copy.forkSeconds;
+        delete copy.deployedAt;
+        copy.deploys = [];
+        await run(sb, ctxFor(s.name), "apt-get update -qq && apt-get install -y -qq socat >/dev/null", { label: "install private networking" });
+        return { copy, sb };
+      }
+      if (opts.relay && s.type === "postgres") {
+        copy.password = randomBytes(24).toString("hex");
+        await run(sb, ctxFor(s.name), `gosu postgres psql -X -v ON_ERROR_STOP=1 -c "$Q"`, {
+          label: "isolate preview credentials",
+          env: { Q: `ALTER ROLE postgres PASSWORD '${copy.password}';
+            ALTER ROLE spur_demo_reader NOLOGIN PASSWORD NULL;
+            GRANT INSERT, UPDATE, DELETE ON public.notes TO spur_demo_reader;
+            GRANT USAGE ON SEQUENCE public.notes_id_seq TO spur_demo_reader;` },
+        });
+      }
       log(ctxFor(s.name), `Forked ${from}/${s.name} → sandbox ${sb.id} in ${copy.forkSeconds}s (disk + memory, copy-on-write)`);
       if (copy.type === "app" && dbFor(src)) {
         await run(sb, ctxFor(s.name), "archil services delete web && archil services delete db-tunnel", { label: "disconnect inherited app from source database" });
@@ -549,6 +590,7 @@ async function finishFork(p, from, e, opts, env, forked, ctxFor, t0) {
         await wire(sb, ctx, p, e, copy);
         copy.url = await healthcheck(sb, ctx);
         copy.status = "running";
+        if (opts.relay) copy.deployedAt = now();
         log(ctx, `Live at https://${copy.url}`);
       })
   );
