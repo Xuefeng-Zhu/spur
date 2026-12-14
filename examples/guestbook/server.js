@@ -2,6 +2,7 @@ import http from "node:http";
 import pg from "pg";
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+pool.on("error", (err) => console.error("Postgres idle connection failed", err.code || err.name));
 const ENV = process.env.SPUR_ENVIRONMENT || "local";
 const BANNER = process.env.BANNER || "Holiday Guestbook";
 

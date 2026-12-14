@@ -98,6 +98,16 @@ async function sandboxOf(svc) {
   return archil.getSandbox(svc.sandboxId);
 }
 
+async function readySandbox(svc) {
+  const sb = await sandboxOf(svc);
+  if (sb.status === "paused") await sb.resume();
+  return sb;
+}
+
+async function closeTransport(sb) {
+  if (sb) await sb.processes?.disconnect().catch(() => {});
+}
+
 export async function assertCapacity(needed) {
   if (needed === 0) return;
   const limit = Number(process.env.SPUR_SANDBOX_LIMIT || 5);
@@ -181,10 +191,11 @@ export async function addPostgres(p, e = "production", name = "postgres") {
   const password = randomBytes(18).toString("hex");
   env.services[name] = { name, type: "postgres", status: "deploying", createdAt: now(), password, logs: [] };
   save();
+  let sb;
   try {
     const t0 = Date.now();
     log(ctx, `Provisioning Archil sandbox from ${PG_IMAGE}`);
-    const sb = await archil.createSandbox({
+    sb = await archil.createSandbox({
       name: sandboxName(p, e, name),
       baseImage: PG_IMAGE,
       vcpuCount: 1,
@@ -222,6 +233,8 @@ echo "postgres ready"`;
     await removeSandbox(env.services[name]).catch((cleanup) => log(ctx, `ERROR Cleanup: ${cleanup.message}`));
     save();
     throw err;
+  } finally {
+    await closeTransport(sb);
   }
 }
 
@@ -229,9 +242,13 @@ export async function sql(p, e, name, query) {
   const svc = getEnv(p, e).services[name];
   if (svc?.type !== "postgres") throw new Error(`${name} is not a Postgres service`);
   if (typeof query !== "string" || !query.trim()) throw new Error("A SQL query is required");
-  const sb = await sandboxOf(svc);
-  const res = await sb.exec(`gosu postgres psql -X -P pager=off -v ON_ERROR_STOP=1 -c "$Q"`, { env: { Q: query }, timeoutSeconds: 60 });
-  return { ok: res.exitCode === 0, output: (res.stdout || "") + (res.stderr || "") };
+  const sb = await readySandbox(svc);
+  try {
+    const res = await sb.exec(`gosu postgres psql -X -P pager=off -v ON_ERROR_STOP=1 -c "$Q"`, { env: { Q: query }, timeoutSeconds: 60 });
+    return { ok: res.exitCode === 0, output: (res.stdout || "") + (res.stderr || "") };
+  } finally {
+    await closeTransport(sb);
+  }
 }
 
 // ---------- app services ----------
@@ -295,10 +312,10 @@ export async function deployApp(p, e, name, source) {
   svc.status = "deploying";
   save();
   const t0 = Date.now();
+  let sb;
   try {
-    let sb;
     if (svc.sandboxId) {
-      sb = await sandboxOf(svc);
+      sb = await readySandbox(svc);
       if (sb.status !== "running") {
         if (INACTIVE.has(sb.status)) await assertCapacity(1);
         await sb.start();
@@ -333,6 +350,8 @@ export async function deployApp(p, e, name, source) {
     log(ctx, `ERROR ${err.message}`);
     save();
     throw err;
+  } finally {
+    await closeTransport(sb);
   }
 }
 
@@ -400,18 +419,31 @@ export async function setVars(p, e, name, vars) {
   for (const [k, v] of Object.entries(vars)) if (v === null || v === "") delete svc.vars[k];
   save();
   if (svc.sandboxId && svc.status === "running") {
-    const sb = await sandboxOf(svc);
-    await wire(sb, { project: p, env: e, service: name, deployId: id() }, p, e, svc);
+    const sb = await readySandbox(svc);
+    try {
+      await wire(sb, { project: p, env: e, service: name, deployId: id() }, p, e, svc);
+    } finally {
+      await closeTransport(sb);
+    }
   }
   return svc;
 }
 
 export async function serviceLogs(p, e, name, lines = 100) {
-  const svc = getEnv(p, e).services[name];
-  const sb = await sandboxOf(svc);
+  const { services } = getEnv(p, e);
+  const svc = services[name];
+  const sb = await readySandbox(svc);
   const unit = svc.type === "postgres" ? "postgres" : "web";
-  const res = await sb.exec(`archil services logs ${unit} 2>&1 | tail -${lines}`, { timeoutSeconds: 30 });
-  return res.stdout;
+  try {
+    const res = await sb.exec(`archil services logs ${unit} 2>&1 | tail -${lines}`, { timeoutSeconds: 30 });
+    let output = res.stdout || "";
+    for (const db of Object.values(services).filter((service) => service.type === "postgres" && service.password)) {
+      output = output.replaceAll(db.password, "[redacted]");
+    }
+    return output;
+  } finally {
+    await closeTransport(sb);
+  }
 }
 
 // ---------- the hero: fork an environment ----------
@@ -429,6 +461,7 @@ export async function forkEnv(p, from, to, opts = {}) {
   const env = (proj.envs[e] = { name: e, forkedFrom: from, createdAt: now(), status: "forking", services: {} });
   save();
   const ctxFor = (s) => ({ project: p, env: e, service: s, deployId: id() });
+  const children = [];
 
   // 1. fork every sandbox in parallel: root disk (copy-on-write) + memory
   const results = await Promise.allSettled(
@@ -448,6 +481,7 @@ export async function forkEnv(p, from, to, opts = {}) {
         labels: { spur: "1", project: p, env: e, service: s.name, forkedFrom: from },
         wait: false,
       });
+      children.push(sb);
       copy.sandboxId = sb.id;
       save();
       for (let i = 0; sb.status === "pending" && i < 120; i++) {
@@ -474,6 +508,8 @@ export async function forkEnv(p, from, to, opts = {}) {
     await Promise.allSettled(Object.values(env.services).map(removeSandbox));
     save();
     throw err;
+  } finally {
+    await Promise.all(children.map(closeTransport));
   }
 }
 
