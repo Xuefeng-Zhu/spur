@@ -14,7 +14,10 @@ function job(res, fn) {
 }
 
 app.get("/api/state", (req, res) => res.json(S.publicState()));
-app.post("/api/projects", (req, res) => res.json(S.createProject(req.body.name)));
+app.post("/api/projects", (req, res) => {
+  const project = S.createProject(req.body.name);
+  res.json(S.listProjects()[project.id]);
+});
 app.delete("/api/projects/:p", (req, res) => job(res, () => S.deleteProject(req.params.p)));
 app.post("/api/projects/:p/envs/:e/postgres", (req, res) => job(res, () => S.addPostgres(req.params.p, req.params.e, req.body.name || "postgres")));
 app.post("/api/projects/:p/envs/:e/services", (req, res) => {
@@ -41,7 +44,19 @@ app.post("/api/projects/:p/envs/:e/fork", (req, res) =>
   job(res, () => S.forkEnv(req.params.p, req.params.e, req.body.name, { branch: req.body.branch || undefined }))
 );
 app.delete("/api/projects/:p/envs/:e", (req, res) => job(res, () => S.deleteEnv(req.params.p, req.params.e)));
-app.post("/api/refresh", async (req, res) => res.json(await S.refreshStatus()));
+let refreshInFlight;
+function refresh() {
+  refreshInFlight ??= S.refreshStatus().finally(() => { refreshInFlight = undefined; });
+  return refreshInFlight;
+}
+
+app.post("/api/refresh", async (req, res) => {
+  try {
+    res.json(await refresh());
+  } catch {
+    res.status(502).json({ error: "Could not refresh sandbox status from Archil" });
+  }
+});
 
 app.get("/api/events", (req, res) => {
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
@@ -52,7 +67,7 @@ app.get("/api/events", (req, res) => {
   S.bus.on("state", onState);
   S.bus.on("log", onLog);
   const ping = setInterval(() => res.write(": ping\n\n"), 15000);
-  req.on("close", () => {
+  res.on("close", () => {
     clearInterval(ping);
     S.bus.off("state", onState);
     S.bus.off("log", onLog);
@@ -63,5 +78,6 @@ app.use(express.static(path.join(root, "../web/dist")));
 app.get("*", (req, res) => res.sendFile(path.join(root, "../web/dist/index.html")));
 
 const port = process.env.PORT || 4400;
+await refresh().catch(() => console.warn("Initial Archil status refresh failed"));
 app.listen(port, () => console.log(`Spur dashboard → http://localhost:${port}`));
-setInterval(() => S.refreshStatus().catch(() => {}), 20000);
+setInterval(() => refresh().catch(() => {}), 20000);
