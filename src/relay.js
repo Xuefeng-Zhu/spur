@@ -1,7 +1,8 @@
 import express from "express";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { isIP } from "node:net";
-import { validate, fixed, slots, demoName } from "./policy.js";
+import { validateJob, capacity, fixed, slots, demoName } from "./policy.js";
+import { projectId } from "./repository.js";
 import * as demo from "./demo.js";
 
 const token = Buffer.from(process.env.SPUR_RELAY_TOKEN || "");
@@ -15,7 +16,11 @@ function limit(req, res, group, max, window = 60000) {
   const bucket = (buckets.get(key) || []).filter(t => t > now);
   if (bucket.length >= max || buckets.size >= 20000 && !buckets.has(key)) {
     res.set("Retry-After", String(Math.ceil(((bucket[0] || now + window) - now) / 1000)));
-    res.status(429).json({ error: group === "fork" ? "Three forks per hour per IP. Try again later." : "Too many requests. Try again shortly." });
+    const messages = {
+      create: "Two projects per hour per IP. Try again later.",
+      fork: "Three forks per hour per IP. Try again later.",
+    };
+    res.status(429).json({ error: messages[group] || "Too many requests. Try again shortly." });
     return true;
   }
   buckets.set(key, [...bucket, now + window]);
@@ -63,7 +68,7 @@ export function install(app) {
       clearTimeout(timer);
       wake = undefined;
       const job = pending()[0];
-      res.json(job ? { id: job.id, action: job.action, env: job.env, data: job.data } : {});
+      res.json(job ? { id: job.id, action: job.action, project: job.project, env: job.env, data: job.data } : {});
     };
     const timer = setTimeout(send, 10000);
     wake = send;
@@ -85,17 +90,20 @@ export function install(app) {
     if (!job.result) return res.status(202).json({ job: job.id });
     res.status(job.result.error ? 409 : 200).json(job.result);
   });
-  const base = "/api/projects/guestbook/envs/:env";
+  const base = "/api/projects/:project/envs/:env";
   function submit(action) {
     return async (req, res) => {
       const env = req.params.env;
       const data = req.body || {};
       const state = demo.publicState();
-      const envs = state.projects.guestbook.envs;
+      if (action === "create" && typeof data.repo === "string" && !Object.hasOwn(data, "id"))
+        data.id = projectId(data.repo, true, randomUUID().slice(0, 8));
+      const project = action === "create" ? data.id : req.params.project;
+      const envs = state.projects[project]?.envs;
       const deny = (error, status = 403) => res.status(status).json({ error });
       if (action === "sql") {
         if (limit(req, res, "sql", 24)) return;
-        if (fixed(env)) {
+        if (project === "guestbook" && fixed(env)) {
           try {
             const result = await demo.sql("guestbook", env, "postgres", data.query);
             return res.status(result.busy ? 429 : result.ok ? 200 : 403).json(result);
@@ -106,24 +114,32 @@ export function install(app) {
         data.name = demoName(data.name);
         if (data.branch === "") delete data.branch;
       }
-      const error = validate({ action, env, data }, envs);
+      const job = { project, action, env, data };
+      const error = validateJob(job, state.projects);
       if (error) return deny(error);
       if (!state.online) return deny("Control plane offline - read-only", 503);
       const queue = pending();
       if (queue.length >= 8 || jobs.size >= 256) return deny("Queue full. Try again shortly.", 429);
       if (action === "fork") {
-        const reserved = queue.filter(j => j.action === "fork").map(j => j.data.name);
+        const reserved = queue.filter(j => j.project === project && j.action === "fork").map(j => j.data.name);
         if (envs[data.name] || reserved.includes(data.name)) return deny("Name already taken", 409);
-        const busy = slots(envs, reserved);
+        const busy = project === "guestbook" && slots(envs, reserved);
         if (busy) return deny(busy, 429);
-        if (limit(req, res, "fork", 3, 3600000)) return;
+      }
+      if (action === "create" && queue.some(j => j.project === project)) return deny("Name already taken", 409);
+      if (action === "create" || action === "fork") {
+        const busy = capacity(state.projects, [...queue, job]);
+        if (busy) return deny(busy, 429);
+        if (limit(req, res, action, action === "create" ? 2 : 3, 3600000)) return;
       }
       const id = randomUUID();
-      jobs.set(id, { id, action, env, data, until: Date.now() + 300000 });
+      jobs.set(id, { id, ...job, until: Date.now() + 600000 });
       wake?.();
       res.status(202).json({ job: id });
     };
   }
+  app.post("/api/projects", submit("create"));
+  app.delete("/api/projects/:project", submit("remove"));
   app.post(base + "/fork", submit("fork"));
   app.delete(base, submit("delete"));
   app.post(base + "/services/web/redeploy", submit("redeploy"));

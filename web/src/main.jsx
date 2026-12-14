@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Database, GitBranch, Globe, Plus, Trash2, X, Play, Terminal, Boxes, GitFork, Loader2, ExternalLink, RefreshCw, Github, Layers3, Network } from "lucide-react";
 import { demoName, owned } from "../../src/policy.js";
+import { repoError, projectId } from "../../src/repository.js";
 import { toast } from "sonner";
 import { Canvas, Dot, serviceStatus } from "./components/Canvas";
 import { Timeline, time } from "./components/Timeline";
@@ -55,11 +56,12 @@ function useSpur() {
   return { state, logs, offline, setState };
 }
 
-function Picker({ label, value, items, onChange, icon }) {
-  return <Select value={value} onValueChange={onChange}>
+function Picker({ label, value, items, onChange, icon, onNew }) {
+  return <Select value={value} onValueChange={v => v === "+new" ? onNew() : onChange(v)}>
     <SelectTrigger aria-label={label}>{icon}<SelectValue /></SelectTrigger>
     <SelectContent position="popper" align="start">
       {items.map(item => <SelectItem key={item.id || item.name} value={item.id || item.name}>{item.name}</SelectItem>)}
+      {onNew && <SelectItem className="border-t mt-1 text-primary" value="+new"><span className="flex items-center gap-2"><Plus size={15}/>New project</span></SelectItem>}
     </SelectContent>
   </Select>;
 }
@@ -74,11 +76,51 @@ function App() {
   const project = state?.projects?.[pid] || projects[0];
   const [envName, setEnvName] = useState("production");
   const env = project?.envs[envName] || project?.envs.production;
-  const locked = demo && !(state.online && owned(env));
+  const locked = demo && !(state.online && (owned(env) || project?.relay));
   const [selected, setSelected] = useState(null);
   const [modal, setModal] = useState(null);
   const [error, setError] = useState("");
   const [refreshing, setRefreshing] = useState(false);
+
+  const [creating, setCreating] = useState(null);
+  const [createError, setCreateError] = useState("");
+  useEffect(() => {
+    if (!creating) return;
+    if (state?.projects[creating]) {
+      setPid(creating);
+      selectEnv("production");
+      setModal(null);
+      setCreating(null);
+      return;
+    }
+    const timer = setInterval(() => api("GET", "/api/state").then(setState).catch(() => {}), 800);
+    return () => clearInterval(timer);
+  }, [creating, state]);
+
+  async function create(data) {
+    setCreating(data.id);
+    setCreateError("");
+    try {
+      await api("POST", "/api/projects", data);
+    } catch (err) {
+      const snapshot = await api("GET", "/api/state").catch(() => null);
+      if (snapshot?.projects[data.id]) {
+        setState(snapshot);
+        toast.error("Deployment failed. See the build logs.");
+      } else {
+        setCreateError(err.message);
+        setCreating(null);
+      }
+      return;
+    }
+    await api("GET", "/api/state").then(setState).catch(() => {});
+
+  }
+
+  function newProject() {
+    setCreateError("");
+    setModal("project");
+  }
 
   function selectEnv(name) {
     setEnvName(name);
@@ -99,7 +141,11 @@ function App() {
     }
   }
 
-  const fork = demo && !owned(env) ? project?.envs["pr-1"] : env?.forkedFrom ? env : Object.values(project?.envs || {}).filter(e => e.forkedFrom === env?.name && e.readySeconds != null).at(-1);
+  const services = Object.values(env?.services || {});
+  const canFork = (!demo || state.online) && env?.status !== "forking" &&
+    services.length > 0 && services.every(s => s.status === "running") &&
+    (!project.repository || env.services.web);
+  const fork = demo && !project?.relay && !owned(env) ? project?.envs["pr-1"] : env?.forkedFrom ? env : Object.values(project?.envs || {}).filter(e => e.forkedFrom === env?.name && e.readySeconds != null).at(-1);
   return (
     <div className="workspace">
       <header className="topbar">
@@ -108,7 +154,7 @@ function App() {
         </div>
         {project && <>
           <span className="slash">/</span>
-          <Picker label="Project" value={project.id} items={projects} icon={<Layers3/>} onChange={id => {setPid(id); selectEnv("production");}}/>
+          <Picker label="Project" onNew={!demo || state.online ? newProject : undefined} value={project.id} items={projects} icon={<Layers3/>} onChange={id => {setPid(id); selectEnv("production");}}/>
           <span className="slash">/</span>
           <Picker label="Environment" value={env.name} items={Object.values(project.envs)} icon={<GitBranch/>} onChange={selectEnv}/>
         </>}
@@ -129,11 +175,7 @@ function App() {
           {state && !project && <div className="empty-message">
             <Boxes size={26} />
             <h1>No projects yet</h1>
-            <button className="btn-primary" onClick={async () => {
-              const name = prompt("Project name");
-              if (!name?.trim()) return;
-              try { await api("POST", "/api/projects", { name }); } catch (err) { setError(err.message); }
-            }}><Plus size={16} /> New project</button>
+            <button className="btn-primary" onClick={newProject}><Plus size={16} /> New project</button>
           </div>}
 
           {env && <>
@@ -144,15 +186,27 @@ function App() {
               </div>
               <div className="canvas-actions">
                 <button className="btn-ghost add-service" disabled={demo} title={demo ? "Adding services is unavailable in the public demo" : undefined} onClick={() => setModal("new")}><Plus size={16} /> Add service</button>
-                <button className="btn-fork" onClick={() => setModal("fork")} disabled={env.status === "forking" || !Object.keys(env.services).length || (demo && !state.online)}>
+                <button className="btn-fork" onClick={() => setModal("fork")} disabled={!canFork}>
                   <GitFork size={17} /> Fork environment
                 </button>
               </div>
             </div>
 
-            <Canvas demo={demo} services={Object.values(env.services)} selected={selected} onSelect={setSelected} />
-            {(env.error || env.status === "failed") && <p className="workspace-error" role="alert">{env.error || (demo ? "Health check failed" : "Fork failed")}</p>}
+            <Canvas demo={demo} services={services} selected={selected} onSelect={setSelected} />
+            {project.repository && <BuildStatus project={project} env={env} logs={logs} demo={demo}/>}
+            {!project.repository && (env.error || env.status === "failed") && <p className="workspace-error" role="alert">{env.error || (demo ? "Health check failed" : "Fork failed")}</p>}
             {fork?.readySeconds != null && <Timeline fork={fork} selectEnv={selectEnv}/>}
+            {project.repository && !env.forkedFrom && <div className="environment-footer">
+              <button className="btn-ghost" disabled={locked} onClick={async () => {
+                if (!confirm(`Delete ${project.id}, all previews and their data?`)) return;
+                try {
+                  await api("DELETE", `/api/projects/${project.id}`);
+                  setState(await api("GET", "/api/state"));
+                  setPid(null);
+                  selectEnv("production");
+                } catch (err) { setError(err.message); }
+              }}><Trash2 size={14}/> Delete project</button>
+            </div>}
             {env.forkedFrom && env.status !== "forking" && <div className="environment-footer">
               <button className="btn-ghost" {...(locked && readOnly)} onClick={async () => {
                 if (!confirm(`Delete ${env.name} and its services?`)) return;
@@ -165,10 +219,83 @@ function App() {
           </>}
         </main>
       {selected && env?.services[selected] && <Panel locked={locked} demo={demo} key={`${project.id}/${env.name}/${selected}`} project={project} env={env} svc={env.services[selected]} logs={logs} onClose={() => setSelected(null)} />}
+      {modal === "project" && <ProjectModal demo={demo} busy={!!creating} error={createError} submit={create} onClose={() => setModal(null)}/>}
       {modal === "new" && <NewModal project={project} env={env} onClose={() => setModal(null)} />}
-      {modal === "fork" && <ForkModal demo={demo} online={state.online} logs={logs} project={project} env={env} onClose={() => setModal(null)} onForked={(name) => { selectEnv(name); setModal(null); }} />}
+      {modal === "fork" && <ForkModal demo={demo} online={state.online} logs={logs} project={project} env={env} onClose={() => setModal(null)} onForked={async (name) => { await api("GET", "/api/state").then(setState).catch(() => {}); selectEnv(name); setModal(null); }} />}
     </div>
   );
+}
+
+function ProjectModal({ demo, busy, submit, error, onClose }) {
+  const [repo, setRepo] = useState("https://github.com/Xuefeng-Zhu/spur");
+  const [branch, setBranch] = useState("");
+  const [rootDir, setRoot] = useState("examples/guestbook");
+  const [postgres, setPostgres] = useState(true);
+  const [validation, setValidation] = useState("");
+  function deploy(event) {
+    event.preventDefault();
+    const data = { repo, branch, rootDir, postgres };
+    const issue = repoError(data);
+    setValidation(issue);
+    if (!issue) submit({ ...data, id: projectId(repo, demo, crypto.randomUUID().slice(0, 8)) });
+  }
+  return <Modal title="New project" busy={busy} onClose={onClose}>
+    <form onSubmit={deploy} className="modal-form" noValidate>
+      <label><span className="flex gap-2 items-center"><Github size={16}/>Public GitHub repository URL</span>
+        <Input className="input" type="url" autoComplete="off" value={repo} onChange={e => setRepo(e.target.value)}/>
+      </label>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <label>Branch<Input className="input" placeholder="Default branch" value={branch} onChange={e => setBranch(e.target.value)}/></label>
+        <label>Root directory<Input className="input" placeholder="Repository root" value={rootDir} onChange={e => setRoot(e.target.value)}/></label>
+      </div>
+      <button type="button" disabled={busy} role="switch" aria-checked={postgres} aria-label="Add PostgreSQL" className="db-option" onClick={() => setPostgres(!postgres)}>
+        <Database size={18}/> Add PostgreSQL <span/>
+      </button>
+      {demo && <p className="text-muted-foreground text-xs leading-5">Anyone can view, edit or delete this project. Use sample data only. Spur deletes the project and its previews after 30 minutes.</p>}
+      {(validation || error) && <p className="field-error" role="alert">{validation || error}</p>}
+      <button className="btn-primary justify-center" disabled={busy}>{busy ? <><Loader2 size={16} className="animate-spin"/>Checking repository…</> : <><Play size={15}/>Deploy project</>}</button>
+    </form>
+  </Modal>;
+}
+
+function useBuildLogs(project, env, svc, demo) {
+  const [saved, setSaved] = useState([]);
+  const path = svc && !demo && `/api/projects/${project}/envs/${env.name}/services/${svc.name}/build-logs`;
+  useEffect(() => {
+    setSaved([]);
+    if (!path) return;
+    let closed = false;
+    const load = () => api("GET", path).then(rows => { if (!closed) setSaved(rows); }).catch(() => {});
+    load();
+    const timer = svc.status === "deploying" && setInterval(load, 1500);
+    return () => { closed = true; clearInterval(timer); };
+  }, [path, svc?.status]);
+  return saved;
+}
+
+function BuildStatus({ project, env, demo, logs }) {
+  const { web, postgres } = env.services;
+  const svc = web || postgres;
+  const saved = useBuildLogs(project.id, env, svc, demo);
+  const failed = svc?.status === "failed" || env.status === "failed";
+  const live = !failed && web?.url && web.status === "running";
+  const lines = demo ? svc?.logs || [] : [...saved, ...logs.filter(l =>
+    l.project === project.id && l.env === env.name && l.service === svc?.name && (!saved.length || l.t > saved.at(-1).t))];
+  const ref = useRef(null);
+  useEffect(() => {
+    const viewport = ref.current?.closest('[data-slot="scroll-area-viewport"]');
+    if (viewport) viewport.scrollTop = viewport.scrollHeight;
+  }, [lines.at(-1)?.t]);
+  return <section className="deploy-status">
+    <div className="timeline-title">
+      <h2><Github size={17}/>{project.repository.repo.slice("https://github.com/".length)}</h2>
+      <span className="lineage"><GitBranch size={14}/>{web?.source?.branch || project.repository.branch || "Default branch"}</span>
+      {live ? <a className="btn-primary ml-auto" href={"https://" + web.url} target="_blank" rel="noreferrer"><ExternalLink size={14}/>Open app</a>
+        : failed ? <strong role="alert" className="ml-auto text-red-300">Deployment failed</strong>
+        : <span className="total"><Loader2 size={15} className="animate-spin"/>{web ? "Deploying web" : "Provisioning services"}</span>}
+    </div>
+    {!live && <LogBox ref={ref} lines={lines} empty="Waiting for deployment logs…"/>}
+  </section>;
 }
 
 function Panel({ locked, demo, project, env, svc, logs, onClose }) {
@@ -216,7 +343,7 @@ function Panel({ locked, demo, project, env, svc, logs, onClose }) {
       {tabs.map(t => (
         <TabsContent key={t} value={t} className="min-h-0 overflow-auto p-5">
           {t === "deployments" && <Deployments project={project.id} svc={svc} env={env} logs={logs} />}
-          {t === "variables" && <Variables locked={locked} demo={demo} base={base} svc={svc} env={env} />}
+          {t === "variables" && <Variables custom={!!project.repository} locked={locked} demo={demo} base={base} svc={svc} env={env} />}
           {t === "logs" && <RuntimeLogs base={base} />}
           {t === "data" && <Data preview={demo && !locked} demo={demo} base={base} key={env.name} />}
           {t === "settings" && <SettingsTab svc={svc} />}
@@ -229,10 +356,13 @@ function Panel({ locked, demo, project, env, svc, logs, onClose }) {
 }
 
 function Deployments({ project, svc, env, logs }) {
+  const saved = useBuildLogs(project, env, svc, svc.runtimeLogs != null);
   const mine = useMemo(() => {
     const live = logs.filter((l) => l.project === project && l.env === env.name && l.service === svc.name);
-    return live.length ? live : svc.logs || [];
-  }, [logs, project, svc, env.name]);
+    if (svc.logs?.length) return svc.logs;
+    if (saved.length && (!live.length || saved.at(-1).t >= live.at(-1).t)) return saved;
+    return live;
+  }, [logs, project, svc, env.name, saved]);
   const ref = useRef();
   useEffect(() => { ref.current?.lastElementChild?.scrollIntoView({block:"nearest"}); }, [mine.length]);
   return (
@@ -270,13 +400,13 @@ const LogBox = React.forwardRef(({ lines, empty = "No build logs yet." }, ref) =
   </ScrollArea>
 ));
 
-function Variables({ locked, demo, base, svc, env }) {
-  const [keyName, setKeyName] = useState(demo ? "BANNER" : "");
+function Variables({ custom, locked, demo, base, svc, env }) {
+  const [keyName, setKeyName] = useState(demo && !custom ? "BANNER" : "");
   const [value, setValue] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const vars = svc.vars || {};
-  const injected = { PORT: "8080", SPUR_ENVIRONMENT: env.name, DATABASE_URL: Object.values(env.services).some((s) => s.type === "postgres") ? "postgresql://postgres:••••@127.0.0.1:5432/postgres" : undefined };
+  const injected = { PORT: "8080", SPUR_ENVIRONMENT: env.name, DATABASE_URL: Object.values(env.services).some((s) => s.type === "postgres") ? `postgresql://${demo && custom ? "spur_app" : "postgres"}:••••@127.0.0.1:5432/postgres` : undefined };
 
   async function save(vars) {
     setError("");
@@ -293,7 +423,7 @@ function Variables({ locked, demo, base, svc, env }) {
 
   return (
     <div className="space-y-3 text-sm">
-      {demo && !locked && <p>BANNER appears on the public guestbook. Use sample text only.</p>}
+      {demo && !locked && <p>Variables are visible to the public app. Use sample text only.</p>}
       {Object.entries(vars).map(([key, val]) => (
         <div key={key} className="variable-row">
           <span className="text-foreground truncate">{key}</span>
@@ -303,9 +433,9 @@ function Variables({ locked, demo, base, svc, env }) {
       ))}
       <form className="variable-row" title={locked ? readOnly.title : undefined} onSubmit={async (e) => {
         e.preventDefault();
-        if (await save({ [keyName]: value })) { setKeyName(demo ? "BANNER" : ""); setValue(""); }
+        if (await save({ [keyName]: value })) { setKeyName(demo && !custom ? "BANNER" : ""); setValue(""); }
       }}>
-        <Input disabled={demo} aria-label="Variable name" className="input font-mono" placeholder="KEY" required pattern="[A-Za-z_][A-Za-z0-9_]*" value={keyName} onChange={(e) => setKeyName(e.target.value.toUpperCase())} />
+        <Input disabled={locked || (demo && !custom)} aria-label="Variable name" className="input font-mono" placeholder="KEY" required pattern="[A-Za-z_][A-Za-z0-9_]*" value={keyName} onChange={(e) => setKeyName(e.target.value.toUpperCase())} />
         <Input disabled={locked} maxLength={demo ? 120 : undefined} aria-label="Variable value" className="input font-mono" placeholder="Value" required value={value} onChange={(e) => setValue(e.target.value)} />
         <button className="btn-primary" disabled={busy} {...(locked && readOnly)}>Save</button>
       </form>
@@ -404,7 +534,7 @@ function SettingsTab({ svc }) {
     <div className="space-y-2 font-mono text-xs text-zinc-400 break-all">
       <div><span className="text-zinc-500 w-32 inline-block">archil sandbox</span>{svc.sandboxId || (svc.runtimeLogs != null ? "Hidden" : "Pending")}</div>
       <div><span className="text-zinc-500 w-32 inline-block">sandbox state</span>{serviceStatus(svc)}</div>
-      {svc.source && <div><span className="text-zinc-500 w-32 inline-block">source</span>{svc.source.repo ? `${svc.source.repo} @ ${svc.source.branch || "main"} ${svc.source.rootDir || ""}` : svc.source.dir}</div>}
+      {svc.source && <div><span className="text-zinc-500 w-32 inline-block">source</span>{svc.source.repo ? `${svc.source.repo} @ ${svc.source.branch || "default"} ${svc.source.rootDir || ""}` : svc.source.dir}</div>}
       {svc.host && <div><span className="text-zinc-500 w-32 inline-block">tcp endpoint</span>{svc.host}:443</div>}
     </div>
   );
@@ -438,7 +568,7 @@ function NewModal({ project, env, onClose }) {
         <h3 className="flex items-center gap-2 text-sm font-medium"><Github size={16} /> Deploy a GitHub repository</h3>
         <label>Repository URL<Input className="input" type="url" required value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="https://github.com/owner/repo" /></label>
         <div className="grid grid-cols-2 gap-2">
-          <label>Branch<Input className="input" value={branch} onChange={(e) => setBranch(e.target.value)} placeholder="main" /></label>
+          <label>Branch<Input className="input" value={branch} onChange={(e) => setBranch(e.target.value)} placeholder="Default branch" /></label>
           <label>Root directory<Input className="input" value={rootDir} onChange={(e) => setRootDir(e.target.value)} placeholder="." /></label>
         </div>
         <label>Service name<Input className="input" required value={name} onChange={(e) => setName(e.target.value)} /></label>
@@ -482,7 +612,7 @@ function ForkModal({ demo, online, project, env, onClose, onForked, logs = [] })
     setStarted(performance.now());
     try {
       const result = await api("POST", `/api/projects/${project.id}/envs/${env.name}/fork`, { name, branch });
-      onForked(result.name);
+      await onForked(result.name);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -493,8 +623,8 @@ function ForkModal({ demo, online, project, env, onClose, onForked, logs = [] })
   return (
     <Modal title="Fork environment" onClose={onClose} busy={started !== null}>
       {started !== null ? <Timeline elapsed={elapsed} source={env} logs={forkLogs} fork={preview || {relay:demo, name:target, forkedFrom:env.name, services:{}}}/> : <>
-      <p className="mb-4 text-sm text-zinc-300">Create an isolated copy of {env.name} with its own service URLs and database.</p>
-      {demo && <p className="mb-4 text-sm">Public preview {target} · expires in 30 min. Use sample data only.</p>}
+      <p className="mb-4 text-sm text-zinc-300">Create an isolated copy of {env.name} with its own service URLs{env.services.postgres && " and database"}.</p>
+      {demo && <p className="mb-4 text-sm">Public preview {target} · {project.relay ? "expires with this project" : "expires in 30 min"}. Use sample data only.</p>}
       <form className="modal-form" onSubmit={fork}>
         <label>Environment name<Input className="input" required value={name} disabled={started !== null} onChange={(e) => setName(e.target.value)} /></label>
         {hasRepo && <label>Branch (optional)<Input className="input" value={branch} disabled={started !== null} onChange={(e) => setBranch(e.target.value)} /></label>}

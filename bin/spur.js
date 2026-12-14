@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { parseArgs } from "node:util";
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -6,6 +7,7 @@ import * as engine from "../src/engine.js";
 
 const usage = `Usage: spur <command>
 
+  init --repo <url> [--branch <ref>] [--root <dir>] [--postgres]
   up [dir]            Deploy a local app and Postgres (default: current directory)
   fork <env> <name>   Fork all services and data into a preview environment
   envs                List environments and live service status
@@ -81,6 +83,12 @@ async function up(dir) {
 async function main() {
   if (!command || command === "--help" || command === "-h" || command === "help") {
     console.log(usage);
+    return;
+  }
+  if (command === "init") {
+    const { values } = parseArgs({ args, options: { repo: { type: "string" }, branch: { type: "string" }, root: { type: "string" }, postgres: { type: "boolean" } } });
+    engine.bus.on("log", entry => console.log(entry.project, entry.service, entry.line));
+    await engine.withStateWrite(() => engine.initRepo({ repo: values.repo, branch: values.branch, rootDir: values.root, postgres: values.postgres }));
     return;
   }
   if (!Object.hasOwn(arity, command)) throw new Error(`Unknown command: ${command}. See spur --help.`);

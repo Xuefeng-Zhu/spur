@@ -4,9 +4,9 @@ import { once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as engine from "../src/engine.js";
 import { cleanup } from "./relay-cleanup.mjs";
-import { owned, fixed, validate, slots, permittedSQL } from "../src/policy.js";
+import { owned, fixed, visitor, capacity, validateJob, slots, permittedSQL } from "../src/policy.js";
 
-const project = "guestbook";
+const guestbookId = "guestbook";
 const source = { dir: "examples/guestbook" };
 const base = new URL(process.env.SPUR_PUBLIC_URL);
 if (base.protocol !== "https:" || base.username || base.password) throw Error("HTTPS required");
@@ -23,7 +23,8 @@ if (existsSync(owner) && existsSync(".spur/worker.pid") &&
   rmSync(".spur/write.lock", { recursive: true });
 }
 writeFileSync(".spur/worker.pid", String(process.pid));
-const envs = () => engine.listProjects()[project].envs;
+const visibleProjects = () => Object.values(engine.listProjects()).filter(p => p.id === guestbookId || visitor(p));
+const visibleEnv = (p, env) => visitor(p) || fixed(env.name) || owned(env);
 const runtime = new Map();
 const progress = new Map();
 let busy = false;
@@ -47,10 +48,30 @@ async function post(route, payload) {
   return response.json();
 }
 
+// Only app output from isolated visitor sandboxes can be published verbatim.
+// Keep SDK failures, sandbox identifiers and all operator logs private.
+function tail(project, env, key) {
+  const logs = engine.buildLogs(project, env, key).slice(-25);
+  return logs.map(({ t, line }) => {
+    if (line.startsWith("ERROR ") && !/^ERROR (?:command failed|Public URL|Root directory|Repository|GitHub|Expected a directory)/.test(line))
+      line = "ERROR Deployment failed. Check the preceding output.";
+    return { t, line: line.replace(/[a-f0-9-]{36}/g, "[sandbox]").replace(/[\x00-\x1f]/g, " ").slice(-240) };
+  });
+}
+
 function snapshot() {
+  const projects = {};
+  for (const p of visibleProjects()) {
+    const { id, name, repository, createdAt, postgres, relay } = p;
+    projects[id] = { id, name, createdAt, repository, postgres, relay, envs: snapshotEnvs(p) };
+  }
+  return { demo: true, projects };
+}
+
+function snapshotEnvs(p) {
   const visible = {};
-  for (const env of Object.values(envs())) {
-    if (!fixed(env.name) && !owned(env)) continue;
+  for (const env of Object.values(p.envs)) {
+    if (!visibleEnv(p, env)) continue;
     const { name, createdAt, forkedFrom, forkSeconds, readySeconds, relay } = env;
     const services = {};
     for (const key of ["web", "postgres"]) {
@@ -61,11 +82,12 @@ function snapshot() {
       services[key] = {
         name: key, type, status, sandboxStatus, deployedAt, forkSeconds,
         url: key === "web" && /^8080-[a-z0-9.-]+\.archil\.app$/.test(svc.url) ? svc.url : undefined,
-        vars: relay && svc.vars?.BANNER ? { BANNER: "••••" } : {},
+        source: visitor(p) && key === "web" ? svc.source : undefined,
+        vars: visitor(p) ? svc.vars : relay && svc.vars?.BANNER ? { BANNER: "••••" } : {},
         runtimeLogs: runtime.get(cache) || "",
-        logs: progress.get(name + "/" + key) || [],
+        logs: visitor(p) ? tail(p.id, name, key) : progress.get(name + "/" + key) || [],
         deploys: svc.deploys?.slice(0, 4).map(({ id, status, startedAt, finishedAt, seconds }) =>
-          ({ id, status, startedAt, finishedAt, seconds, source: "guestbook" })),
+          ({ id, status, startedAt, finishedAt, seconds, source: visitor(p) ? p.repository.repo.slice("https://github.com/".length) : "guestbook" })),
       };
     }
     const status = ["forking", "deleting", "failed"].includes(env.status) ? env.status :
@@ -73,22 +95,23 @@ function snapshot() {
       Object.values(services).find(s => s.status !== "running")?.status || "running";
     visible[name] = { name, createdAt, forkedFrom, forkSeconds, readySeconds, relay, services, status };
   }
-  return { demo: true, projects: { guestbook: { id: project, name: project, envs: visible } } };
+  return visible;
 }
 
 async function refresh() {
   await engine.refreshStatus();
   const tasks = [];
-  const ids = new Set(Object.values(envs()).flatMap(e => Object.values(e.services).map(s => s.sandboxId)));
+  const projects = visibleProjects();
+  const ids = new Set(projects.flatMap(p => Object.values(p.envs).flatMap(e => Object.values(e.services).map(s => s.sandboxId))));
   for (const key of runtime.keys()) if (!ids.has(key)) runtime.delete(key);
-  for (const key of progress.keys()) if (!envs()[key.split("/")[0]]) progress.delete(key);
-  for (const env of Object.values(envs())) {
-    if (!fixed(env.name) && !owned(env)) continue;
+  for (const key of progress.keys()) if (!engine.listProjects().guestbook.envs[key.split("/")[0]]) progress.delete(key);
+  for (const p of projects) for (const env of Object.values(p.envs)) {
+    if (!visibleEnv(p, env)) continue;
     for (const svc of Object.values(env.services)) {
       if (svc.status !== "running" || svc.sandboxStatus !== "running") continue;
       tasks.push((async () => {
-        const lines = await engine.serviceLogs(project, env.name, svc.name, 80);
-        const safe = lines.split(/\r?\n/).map(line => line.match(
+        const lines = await engine.serviceLogs(p.id, env.name, svc.name, 80);
+        const safe = visitor(p) && svc.type === "app" ? lines.slice(-2400) : lines.split(/\r?\n/).map(line => line.match(
           /^(?:> guestbook@1\.0\.0 start$|> node server\.js$|guestbook \((?:production|pr-1|demo-[a-z0-9-]+)\) on :8080$|[\d .:-]+ UTC \[\d+\] LOG:  (?:database system is ready to accept connections|checkpoint starting: time|checkpoint complete: wrote \d+ buffers))/
         )?.[0]).filter(Boolean).slice(-12).join("\n");
         if (safe) runtime.set(svc.sandboxId, safe);
@@ -98,39 +121,50 @@ async function refresh() {
   await Promise.allSettled(tasks);
 }
 
-// Never forward shell output, errors or command arguments.
-engine.bus.on("log", ({ env, service, t, line }) => {
+// The shared guestbook only publishes known progress labels.
+engine.bus.on("log", ({ project: pid, env, service, t, line }) => {
+  if (pid !== guestbookId) return;
   const label = line.match(/^(?:Forked |Uploading |Redeploying |\$ (?:install private networking|isolate preview credentials|unpack source|build|start web|healthcheck)|healthcheck: HTTP 2\d\d|Live at|Deployed in)/)?.[0];
   if (!busy || !label) return;
-  const log = { env, service, t, project, line: label.trim() };
+  const log = { env, service, t, project: pid, line: label.trim() };
   const key = env + "/" + service;
   progress.set(key, [...(progress.get(key) || []).slice(-14), log]);
   post("push", { log }).catch(() => {});
 });
 
 async function execute(job) {
-  const { action, env, data } = job;
-  const all = envs();
-  const error = validate(job, all);
+  const { project, action, env, data } = job;
+  const projects = engine.listProjects();
+  const error = validateJob(job, projects) || (["create", "fork"].includes(action) && capacity(projects, [job]));
   if (error) return { error };
+  if (action === "create") {
+    await engine.initRepo(data, true);
+    return { id: project };
+  }
+  if (action === "remove") {
+    await engine.deleteProject(project);
+    return { ok: true };
+  }
+  const all = projects[project].envs;
+  const guestbook = project === guestbookId;
   if (action === "fork") {
-    if (Object.keys(all).filter(name => name.startsWith("demo-")).length >= 3)
+    if (guestbook && Object.keys(all).filter(name => name.startsWith("demo-")).length >= 3)
       return { error: slots(all) || "All demo slots busy, try again later." };
     if (all[data.name]) return { error: "Name already taken" };
     const { services } = all[env];
-    if (Object.keys(services).length !== 2 || services.web?.type !== "app" || services.postgres?.type !== "postgres")
+    if (services.web?.type !== "app" || (guestbook && (Object.keys(services).length !== 2 || services.postgres?.type !== "postgres")))
       return { error: "Unexpected source services" };
-    for (const key of ["web", "postgres"]) progress.delete(data.name + "/" + key);
-    const { name, forkSeconds, readySeconds } = await engine.forkEnv(project, env, data.name, { relay: true, ...source });
+    if (guestbook) for (const key of ["web", "postgres"]) progress.delete(data.name + "/" + key);
+    const { name, forkSeconds, readySeconds } = await engine.forkEnv(project, env, data.name, { relay: true, ...(guestbook ? source : { branch: data.branch }) });
     return { name, forkSeconds, readySeconds };
   }
   if (action === "delete") await engine.deleteEnv(project, env);
-  if (action === "redeploy") await engine.deployApp(project, env, "web", source);
+  if (action === "redeploy") await engine.deployApp(project, env, "web", guestbook ? source : undefined);
   if (action === "vars") await engine.setVars(project, env, "web", data.vars);
   if (action === "sql") {
     const sql = permittedSQL(data.query, true);
     const result = await engine.sql(project, env, "postgres",
-      "BEGIN; SET LOCAL statement_timeout='3s'; SET LOCAL ROLE spur_demo_reader; " + sql + "; COMMIT;");
+      "BEGIN; SET LOCAL statement_timeout='3s'; SET LOCAL ROLE " + (guestbook ? "spur_demo_reader" : "spur_app") + "; " + sql + "; COMMIT;");
     if (!result.ok) return { error: "Notes query failed or timed out" };
     return { ok: true, output: result.output.slice(0, 32000) };
   }
@@ -146,8 +180,11 @@ async function handle(job) {
   try {
     result = await engine.withStateWrite(() => execute(job));
   } catch (err) {
-    const capacity = err.message?.startsWith("Sandbox capacity:");
-    result = { error: capacity ? "Sandbox capacity reached. Try again later." : "Operation failed. Please retry." };
+    const atLimit = err.message?.startsWith("Sandbox capacity:");
+    result = { error: atLimit ? "Sandbox capacity reached. Try again later." : "Operation failed. Please retry." };
+    if (/^(Repository |GitHub could not|Public URL did not)/.test(err.message)) result.error = err.message;
+    else if (!atLimit && (job.action === "create" || job.action === "redeploy"))
+      result.error = "Deployment failed. Check the build logs and repository settings.";
     console.warn("Operation failed", err.name, err.status || "");
   }
   // Do not persist note contents. Keep completed output in memory for retries.
@@ -168,6 +205,7 @@ async function tick() {
 await cleanup(engine);
 await refresh().catch(() => {});
 setInterval(tick, 3000);
+setInterval(() => { if (busy) tick(); }, 750);
 function reconcile() {
   if (refreshing || busy) return;
   refreshing = true;
@@ -180,7 +218,7 @@ for (;;) {
     await cleanup(engine);
     await post("push", { state: snapshot() });
     const job = await post("poll", {});
-    if (job.id && ["fork","redeploy","delete","vars","sql"].includes(job.action)) {
+    if (job.id && ["create","remove","fork","redeploy","delete","vars","sql"].includes(job.action)) {
       busy = true;
       const result = await handle(job);
       await post("push", { id: job.id, result, state: snapshot() });

@@ -25,8 +25,8 @@ export const bus = new EventEmitter();
 bus.setMaxListeners(0);
 
 export function serviceLogs(project, env, service) {
-  const envs = publicState().projects.guestbook.envs;
-  if (project !== "guestbook" || !Object.hasOwn(envs, env) ||
+  const envs = publicState().projects[project]?.envs;
+  if (!envs || !Object.hasOwn(envs, env) ||
       !Object.hasOwn(envs[env].services, service)) throw Error();
   return envs[env].services[service].runtimeLogs;
 }

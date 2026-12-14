@@ -1,3 +1,4 @@
+import { repoError, projectId } from "./repository.js";
 import { selectQuery } from "./demo-query.js";
 
 export const lifetime = 30 * 60_000;
@@ -54,4 +55,59 @@ export function slots(envs, pending = []) {
   for (const name of pending) if (!envs[name]) times.push(Date.now() + lifetime);
   if (times.length >= 3) return "All demo slots busy, try in " +
     Math.max(1, Math.ceil((Math.min(...times) - Date.now()) / 60000)) + " min";
+}
+
+export const visitor = project => preview(project?.id) && project.relay === true;
+
+export function validateJob(job, projects) {
+  const { project, action, env, data } = job;
+  if (typeof project !== "string" || !data || typeof data !== "object" || Array.isArray(data)) return "Invalid request";
+  const only = (...keys) => Object.keys(data).every(k => keys.includes(k));
+  if (action === "create") {
+    const error = repoError(data);
+    if (error) return error;
+    if (!only("repo", "branch", "rootDir", "postgres", "id") || !preview(project) ||
+        project !== data.id || !/-[a-f0-9]{8}$/.test(project) ||
+        project !== projectId(data.repo, true, project.slice(-8))) return "Invalid project ID";
+    if (projects[project]) return "Project already exists";
+    return;
+  }
+  if (project === "guestbook") return validate(job, projects.guestbook.envs);
+  const target = projects[project];
+  if (!visitor(target) || project !== target.id) return "Protected project";
+  if (action === "remove" && only()) return;
+  const current = target.envs[env];
+  if (!current || current.name !== env || !current.relay) return "Unknown environment";
+  if (action === "delete" && owned(current) && only()) return;
+  if (expires(target) <= Date.now()) return "Project expired";
+  if (action === "fork" && only("name", "branch") && preview(data.name))
+    return repoError({ repo: target.repository.repo, branch: data.branch });
+  if (action === "redeploy" && only()) return;
+  if (action === "vars" && only("vars") && data.vars && Object.keys(data.vars).length === 1) {
+    const [[key, value]] = Object.entries(data.vars);
+    if (/^[A-Z_][A-Z0-9_]{0,47}$/.test(key) && !/^(PORT$|DATABASE_URL$|SPUR_|ARCHIL_)/.test(key) &&
+        (value === null || typeof value === "string" && /^[^\x00-\x1f]{0,120}$/.test(value)) &&
+        (value === null || current.services.web?.vars[key] || Object.keys(current.services.web?.vars || {}).length < 20)) return;
+    return "Use up to 20 public variables with non-reserved names and values up to 120 characters.";
+  }
+  if (action === "sql" && only("query") && current.services.postgres && permittedSQL(data.query, true)) return;
+  return "Unsupported demo action. Data accepts one supported notes query.";
+}
+
+// Count pending reservations once, including while services are still appearing.
+export function capacity(projects, pending) {
+  const used = new Map();
+  const add = (p, e, count) => used.set(p + "/" + e, count);
+  for (const p of Object.values(projects)) {
+    for (const env of Object.values(p.envs)) {
+      if (p.id === "guestbook" && owned(env)) add(p.id, env.name, 2);
+      if (visitor(p)) add(p.id, env.name, Math.max(p.postgres ? 2 : 1, Object.keys(env.services).length));
+    }
+  }
+  for (const { project, action, data } of pending) {
+    if (action === "create") add(project, "production", data.postgres ? 2 : 1);
+    if (action === "fork") add(project, data.name, project === "guestbook" || projects[project]?.postgres ? 2 : 1);
+  }
+  if ([...used.values()].reduce((sum, n) => sum + n, 0) > 8)
+    return "Demo slots busy. Eight sandboxes are shared across projects and previews.";
 }

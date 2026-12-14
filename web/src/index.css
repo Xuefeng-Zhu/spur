@@ -810,3 +810,44 @@ textarea.input {
     grid-column: 1/-1;
   }
 }
+
+.db-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 0;
+  border-block: 1px solid var(--border);
+}
+.db-option span {
+  margin-left: auto;
+  border-radius: 20px;
+  background: #535961;
+  width: 34px;
+  padding: 3px;
+}
+.db-option span::before {
+  content: "";
+  display: block;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: white;
+}
+.db-option[aria-checked="true"] span { background: var(--blue); }
+.db-option[aria-checked="true"] span::before {
+  transform: translateX(14px);
+  background: #081624;
+}
+.deploy-status {
+  padding: 16px 24px;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+.deploy-status .timeline-title {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.deploy-status .log-view {
+  margin-top: 12px;
+  height: min(24vh, 220px);
+}

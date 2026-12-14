@@ -1,5 +1,7 @@
 // Spur engine: a Railway-style PaaS where every service is an Archil sandbox
 // and every environment can be forked (code, processes and database) in seconds.
+import { build } from "./build.js";
+import { repoError, projectId } from "./repository.js";
 import * as archil from "disk";
 import { EventEmitter } from "node:events";
 import { randomBytes } from "node:crypto";
@@ -132,6 +134,7 @@ export function resourceName(name) {
 // ---------- logs ----------
 function log(ctx, line) {
   const { project, env, service, deployId } = ctx;
+  line = line.slice(-1500);
   const entry = { t: now(), project, env, service, deployId, line };
   const svc = state.projects[project]?.envs[env]?.services[service];
   if (svc) {
@@ -159,7 +162,7 @@ async function run(sb, ctx, cmd, opts = {}) {
     onOutput: ({ data }) => {
       buf += Buffer.from(data).toString();
       const lines = buf.split(/\r?\n/);
-      buf = lines.pop();
+      buf = lines.pop().slice(-1500);
       for (const l of lines) if (l.trim()) log(ctx, l);
     },
   });
@@ -170,12 +173,48 @@ async function run(sb, ctx, cmd, opts = {}) {
   return res;
 }
 
+export function buildLogs(p, e, name) {
+  const { services } = getEnv(p, e);
+  return (services[name]?.logs || []).slice(-80).map(entry => ({ ...entry, line: redact(entry.line, services) }));
+}
+
+async function checkRepo(source) {
+  const error = repoError(source);
+  if (error) throw Error(error);
+  const url = "https://api.github.com/repos/" + source.repo.slice("https://github.com/".length);
+  const response = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(12000) })
+    .catch(() => { throw Error("GitHub could not verify this repository. Try again later."); });
+  if (response.status === 404) throw Error("Repository is private or does not exist. Use a public GitHub repository.");
+  if (!response.ok) throw Error("GitHub could not verify this repository. Try again later.");
+  const info = await response.json();
+  if (info.private !== false || info.visibility !== "public") throw Error("Repository must be public.");
+  if (!(info.size <= 200 * 1024)) throw Error("Repository exceeds the 200 MB limit.");
+}
+
 // ---------- projects ----------
-export function createProject(name) {
+export async function initRepo(data, relay = false) {
+  const { repo, branch = "", rootDir = "", postgres = false } = data;
+  const error = repoError(data);
+  if (error) throw Error(error);
+  const p = data.id ?? projectId(repo, relay, id());
+  if (typeof p !== "string" || p !== resourceName(p) || state.projects[p]) throw Error("Invalid or existing project name");
+  const source = { repo, branch, rootDir };
+  await checkRepo(source);
+  await assertCapacity(postgres ? 2 : 1);
+  const project = createProject(p, { relay, repository: source, postgres });
+  if (postgres) await addPostgres(p);
+  await deployApp(p, "production", "web", source, true);
+  return project;
+}
+
+export function createProject(name, options = {}) {
   readState();
   const p = resourceName(name);
   if (state.projects[p]) return state.projects[p];
-  state.projects[p] = { id: p, name, createdAt: now(), envs: { production: { name: "production", createdAt: now(), services: {} } } };
+  state.projects[p] = {
+    id: p, name, createdAt: now(), ...options,
+    envs: { production: { name: "production", createdAt: now(), services: {}, relay: options.relay } },
+  };
   save();
   return state.projects[p];
 }
@@ -205,8 +244,9 @@ export async function addPostgres(p, e = "production", name = "postgres") {
   }
   await assertCapacity(1);
   const ctx = { project: p, env: e, service: name, deployId: id() };
+  const user = getProject(p).relay ? "spur_app" : "postgres";
   const password = randomBytes(18).toString("hex");
-  env.services[name] = { name, type: "postgres", status: "deploying", createdAt: now(), password, logs: [] };
+  env.services[name] = { name, type: "postgres", status: "deploying", createdAt: now(), user, password, logs: [] };
   save();
   let sb;
   try {
@@ -238,7 +278,13 @@ fi
 archil services create postgres --tcp-port 5432 -- gosu postgres postgres -D $PGDATA >/dev/null
 timeout 60 bash -c 'until gosu postgres pg_isready -q; do sleep 1; done'
 echo "postgres ready"`;
-    await run(sb, ctx, setup, { label: "initdb + start postgres service", env: { PGPW: password } });
+    await run(sb, ctx, setup, { label: "initdb + start postgres service", env: { PGPW: user === "postgres" ? password : randomBytes(24).toString("hex") } });
+    if (user === "spur_app") {
+      await run(sb, ctx, 'gosu postgres psql -X -v ON_ERROR_STOP=1 -c "$Q"', {
+        label: "create application role",
+        env: { Q: `CREATE ROLE spur_app LOGIN PASSWORD '${password}'; GRANT CREATE ON SCHEMA public TO spur_app;` },
+      });
+    }
     const host = await sb.exposePort(5432);
     Object.assign(env.services[name], { status: "running", host, deployedAt: now() });
     log(ctx, `Postgres reachable at ${host}:443 (TLS)`);
@@ -247,7 +293,7 @@ echo "postgres ready"`;
   } catch (err) {
     env.services[name].status = "failed";
     log(ctx, `ERROR ${err.message}`);
-    await removeSandbox(env.services[name]).catch((cleanup) => log(ctx, `ERROR Cleanup: ${cleanup.message}`));
+    if (!getProject(p).repository) await removeSandbox(env.services[name]).catch((cleanup) => log(ctx, `ERROR Cleanup: ${cleanup.message}`));
     save();
     throw err;
   } finally {
@@ -295,7 +341,7 @@ function resolvedVars(p, e, svc) {
   const env = getEnv(p, e);
   const db = dbFor(env);
   const vars = { PORT: String(APP_PORT), NODE_ENV: "production", SPUR_PROJECT: p, SPUR_ENVIRONMENT: e, SPUR_SERVICE: svc.name, ...(svc.vars || {}) };
-  if (db) vars.DATABASE_URL = `postgresql://postgres:${db.password}@127.0.0.1:5432/postgres`;
+  if (db) vars.DATABASE_URL = `postgresql://${db.user || "postgres"}:${db.password}@127.0.0.1:5432/postgres`;
   return vars;
 }
 
@@ -310,7 +356,7 @@ echo "build ok"`;
 
 const START = `cd /app && . /app/.spur.env && if [ -f spur.json ] && node -e 'process.exit(require("./spur.json").start?0:1)'; then exec sh -c "$(node -p 'require("./spur.json").start')"; elif [ -f package.json ]; then exec npm start; elif [ -f index.html ]; then exec npx -y serve -l $PORT .; else echo "no start command"; exit 1; fi`;
 
-export async function deployApp(p, e, name, source) {
+export async function deployApp(p, e, name, source, checked = false) {
   // source: { dir } (local directory, like `railway up`) or { repo, branch, rootDir }
   const env = getEnv(p, e);
   name = resourceName(name);
@@ -319,6 +365,8 @@ export async function deployApp(p, e, name, source) {
   let svc = env.services[name];
   if (svc && svc.type !== "app") throw new Error(`${name} is not an app service`);
   if (!(source || svc?.source)) throw new Error("No app source specified");
+  const candidate = source || svc.source;
+  if (candidate.repo && !checked) await checkRepo(candidate);
   if (!svc?.sandboxId) await assertCapacity(1);
   if (!svc) {
     svc = env.services[name] = { name, type: "app", createdAt: now(), vars: {}, deploys: [], logs: [] };
@@ -350,10 +398,10 @@ export async function deployApp(p, e, name, source) {
       svc.sandboxId = sb.id;
       save();
       log(ctx, `Sandbox ${sb.id} running in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
-      await run(sb, ctx, "command -v socat >/dev/null || (apt-get update -qq && apt-get install -y -qq socat >/dev/null) && echo socat ready", { label: "install socat (private networking)" });
+      if (dbFor(env)) await run(sb, ctx, "command -v socat >/dev/null || (apt-get update -qq && apt-get install -y -qq socat >/dev/null) && echo socat ready", { label: "install socat (private networking)" });
     }
     await uploadSource(sb, ctx, svc.source);
-    await run(sb, ctx, BUILD, { label: "build (npm ci && npm run build)" });
+    await buildApp(sb, ctx, svc.source);
     await wire(sb, ctx, p, e, svc);
     const url = await healthcheck(sb, ctx);
     Object.assign(deploy, { status: "success", finishedAt: now(), seconds: +((Date.now() - t0) / 1000).toFixed(1) });
@@ -373,7 +421,7 @@ export async function deployApp(p, e, name, source) {
 }
 
 function describeSource(src = {}) {
-  if (src.repo) return `${src.repo.replace(/^https:\/\/github.com\//, "")}@${src.branch || "main"}${src.rootDir ? "/" + src.rootDir : ""}`;
+  if (src.repo) return `${src.repo.replace(/^https:\/\/github.com\//, "")}@${src.branch || "default"}${src.rootDir ? "/" + src.rootDir : ""}`;
   if (src.dir) return `local: ${path.basename(src.dir)}`;
   return "unknown";
 }
@@ -385,37 +433,65 @@ async function uploadSource(sb, ctx, src) {
     await sb.files.uploadFile(tgz, "/tmp/src.tgz");
     await run(sb, ctx, "mkdir -p /app && find /app -mindepth 1 -maxdepth 1 ! -name node_modules -exec rm -rf {} + && tar -xzf /tmp/src.tgz -C /app && echo unpacked", { label: "unpack source" });
   } else if (src.repo) {
-    const branch = src.branch || "main";
-    if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/.test(src.repo)) throw Error("Expected a GitHub HTTPS repository");
-    await run(
-      sb,
-      ctx,
-      `set -e
-rm -rf /tmp/repo && git clone --depth 1 --branch "$BRANCH" -- "$REPO" /tmp/repo
-sub=$(realpath -e -- "/tmp/repo/$SUBDIR")
-case "$sub/" in /tmp/repo/*) ;; *) exit 1 ;; esac
-mkdir -p /app && find /app -mindepth 1 -maxdepth 1 ! -name node_modules -exec rm -rf {} +
-cp -a "$sub/." /app/ && rm -rf /app/.git
-echo "checked out $(git -C /tmp/repo rev-parse --short HEAD)"`,
-      { label: "git clone", env: { BRANCH: branch, REPO: src.repo, SUBDIR: src.rootDir || "." } }
-    );
+    const error = repoError(src);
+    if (error) throw Error(error);
+    await run(sb, ctx, `set -e
+rm -rf /tmp/repo
+set --
+if [ -n "$BRANCH" ]; then set -- --branch "$BRANCH"; fi
+export GIT_TERMINAL_PROMPT=0
+timeout -k 1 60 git -c http.followRedirects=false clone --depth 1 "$@" -- "$REPO" /tmp/repo || {
+  echo "ERROR GitHub clone failed or exceeded 60 seconds. Check repository and branch."; exit 1;
+}
+[ "$(du -sk --exclude=.git /tmp/repo | cut -f1)" -le 204800 ] || { echo "ERROR Repository exceeds 200 MB"; exit 1; }
+sub=$(realpath -e -- "/tmp/repo/$SUBDIR") || { echo "ERROR Root directory does not exist"; exit 1; }
+case "$sub/" in /tmp/repo/*) ;; *) echo "ERROR Root directory outside repository"; exit 1 ;; esac
+test -d "$sub" || { echo "ERROR Expected a directory"; exit 1; }
+echo "Checked out $(git -C /tmp/repo rev-parse --short HEAD)"
+rm -rf /app /tmp/repo/.git
+mkdir /app && cp -a "$sub/." /app/`,
+      { label: "git clone --depth 1", timeout: 70, env: { BRANCH: src.branch || "", REPO: src.repo, SUBDIR: src.rootDir || "." } });
   } else throw new Error("no source");
+}
+
+async function buildApp(sb, ctx, source) {
+  if (!source.repo) return run(sb, ctx, BUILD, { label: "build (npm ci && npm run build)" });
+  await run(sb, ctx, build, { label: "build · detect runtime and install dependencies", timeout: 240 });
 }
 
 async function wire(sb, ctx, p, e, svc) {
   const env = getEnv(p, e);
   const db = dbFor(env);
   const vars = resolvedVars(p, e, svc);
-  await sb.files.uploadFile(Buffer.from(envFile(vars)), "/app/.spur.env");
+  const start = svc.source?.repo ? "cd /app && . /opt/spur-env && exec bash /opt/spur-start" : START;
+  await sb.files.uploadFile(Buffer.from(envFile(vars)), svc.source?.repo ? "/opt/spur-env" : "/app/.spur.env");
   let cmd = "set -e\n";
   if (db) cmd += tunnelCmd(db.host) + "\n";
   cmd += `archil services delete web >/dev/null 2>&1 || true
-archil services create web --tcp-port ${APP_PORT} -- bash -c '${START.replace(/'/g, `'\\''`)}' >/dev/null
+archil services create web --tcp-port ${APP_PORT} -- bash -c '${start.replace(/'/g, `'\\''`)}' >/dev/null
 echo "service web started"`;
   await run(sb, ctx, cmd, { label: db ? `start web + private tunnel to ${db.name}` : "start web" });
 }
 
 async function healthcheck(sb, ctx) {
+  if (getEnv(ctx.project, ctx.env).services[ctx.service].source?.repo) {
+    const host = await sb.exposePort(APP_PORT);
+    log(ctx, "$ healthcheck · public HTTPS");
+    const until = Date.now() + 180000;
+    let last;
+    while (Date.now() < until) {
+      try {
+        const response = await fetch("https://" + host, { redirect: "manual", signal: AbortSignal.timeout(4000) });
+        await response.body?.cancel();
+        if (last !== response.status) log(ctx, "healthcheck: HTTP " + response.status);
+        last = response.status;
+        if (response.ok) return host;
+      } catch {}
+      await new Promise(resolve => setTimeout(resolve, 1500));
+    }
+    await run(sb, ctx, "archil services logs web | tail -30", { label: "startup logs", allowFail: true });
+    throw Error("Public URL did not return HTTP 2xx within 3 minutes");
+  }
   const res = await run(
     sb,
     ctx,
@@ -442,7 +518,12 @@ export async function setVars(p, e, name, vars) {
     try {
       const ctx = { project: p, env: e, service: name, deployId: id() };
       await wire(sb, ctx, p, e, svc);
-      if (getEnv(p, e).relay) await healthcheck(sb, ctx);
+      if (getEnv(p, e).relay || svc.source?.repo) await healthcheck(sb, ctx);
+    } catch (err) {
+      svc.status = "failed";
+      log({ project: p, env: e, service: name }, "ERROR " + err.message);
+      save();
+      throw err;
     } finally {
       await closeTransport(sb);
     }
@@ -470,6 +551,8 @@ export async function forkEnv(p, from, to, opts = {}) {
   const e = resourceName(to);
   if (proj.envs[e]) throw new Error(`environment ${e} exists`);
   const services = Object.values(src.services);
+  for (const svc of services) if (svc.source?.repo)
+    await checkRepo({ ...svc.source, branch: opts.branch || svc.source.branch });
   if (!services.length || services.some((s) => !s.sandboxId || s.status !== "running")) {
     throw new Error("Deploy all services before forking this environment");
   }
@@ -495,7 +578,7 @@ export async function forkEnv(p, from, to, opts = {}) {
       const ts = Date.now();
       // A production web clone would inherit the dashboard, its secrets and
       // a running tunnel to the parent. Public forks start with clean compute.
-      const clean = opts.relay && s.type === "app";
+      const clean = (opts.relay || s.source?.repo) && s.type === "app";
       const sb = clean ? await archil.createSandbox({
         name: sandboxName(p, e, s.name), baseImage: APP_IMAGE, vcpuCount: 2, memSizeMiB: 4096,
         labels: { spur: "1", project: p, env: e, service: s.name },
@@ -514,21 +597,21 @@ export async function forkEnv(p, from, to, opts = {}) {
       if (sb.status !== "running") throw new Error(`${s.name} fork is ${sb.status}`);
       copy.forkSeconds = +((Date.now() - ts) / 1000).toFixed(1);
       if (clean) {
-        copy.vars = src.relay && s.vars?.BANNER ? { BANNER: s.vars.BANNER } : {};
+        if (!s.source?.repo) copy.vars = src.relay && s.vars?.BANNER ? { BANNER: s.vars.BANNER } : {};
         delete copy.forkSeconds;
         delete copy.deployedAt;
         copy.deploys = [];
-        await run(sb, ctxFor(s.name), "apt-get update -qq && apt-get install -y -qq socat >/dev/null", { label: "install private networking" });
+        if (dbFor(src)) await run(sb, ctxFor(s.name), "apt-get update -qq && apt-get install -y -qq socat >/dev/null", { label: "install private networking" });
         return { copy, sb };
       }
-      if (opts.relay && s.type === "postgres") {
+      if ((opts.relay || proj.repository) && s.type === "postgres") {
         copy.password = randomBytes(24).toString("hex");
         await run(sb, ctxFor(s.name), `gosu postgres psql -X -v ON_ERROR_STOP=1 -c "$Q"`, {
           label: "isolate preview credentials",
-          env: { Q: `ALTER ROLE postgres PASSWORD '${copy.password}';
+          env: { Q: `ALTER ROLE ${copy.user || "postgres"} PASSWORD '${copy.password}';` + (proj.repository ? "" : `
             ALTER ROLE spur_demo_reader NOLOGIN PASSWORD NULL;
             GRANT INSERT, UPDATE, DELETE ON public.notes TO spur_demo_reader;
-            GRANT USAGE ON SEQUENCE public.notes_id_seq TO spur_demo_reader;` },
+            GRANT USAGE ON SEQUENCE public.notes_id_seq TO spur_demo_reader;`) },
         });
       }
       log(ctxFor(s.name), `Forked ${from}/${s.name} → sandbox ${sb.id} in ${copy.forkSeconds}s (disk + memory, copy-on-write)`);
@@ -545,8 +628,13 @@ export async function forkEnv(p, from, to, opts = {}) {
   } catch (err) {
     env.status = "failed";
     env.error = err.message;
-    for (const s of Object.values(env.services)) s.status = "failed";
-    await Promise.allSettled(Object.values(env.services).map(removeSandbox));
+    for (const s of Object.values(env.services)) {
+      s.status = "failed";
+      const deployment = s.deploys?.[0];
+      if (deployment && !deployment.note) Object.assign(deployment, { status: "failed", finishedAt: now() });
+      log(ctxFor(s.name), "ERROR " + err.message);
+    }
+    if (!proj.repository) await Promise.allSettled(Object.values(env.services).map(removeSandbox));
     save();
     throw err;
   } finally {
@@ -572,25 +660,22 @@ async function finishFork(p, from, e, opts, env, forked, ctxFor, t0) {
       .filter((f) => f.copy.type === "app")
       .map(async ({ copy, sb }) => {
         const ctx = ctxFor(copy.name);
-        if (opts.branch && copy.source?.repo) {
-          copy.source = { ...copy.source, branch: opts.branch };
-          const deploy = { id: ctx.deployId, status: "building", startedAt: now(), source: describeSource(copy.source) };
+        let deploy;
+        if (copy.source?.repo || opts.dir) {
+          if (opts.dir) copy.source = { dir: opts.dir };
+          else if (opts.branch) copy.source = { ...copy.source, branch: opts.branch };
+          deploy = { id: ctx.deployId, status: "building", startedAt: now(), source: describeSource(copy.source) };
           copy.deploys = [deploy, ...copy.deploys];
           await uploadSource(sb, ctx, copy.source);
-          await run(sb, ctx, BUILD, { label: "build (warm node_modules from fork)" });
-          Object.assign(deploy, { status: "success", finishedAt: now() });
-        } else if (opts.dir) {
-          copy.source = { dir: opts.dir };
-          const deploy = { id: ctx.deployId, status: "building", startedAt: now(), source: describeSource(copy.source) };
-          copy.deploys = [deploy, ...copy.deploys];
-          await uploadSource(sb, ctx, copy.source);
-          await run(sb, ctx, BUILD, { label: "build (warm node_modules from fork)" });
-          Object.assign(deploy, { status: "success", finishedAt: now() });
+          await buildApp(sb, ctx, copy.source);
         }
         await wire(sb, ctx, p, e, copy);
         copy.url = await healthcheck(sb, ctx);
         copy.status = "running";
-        if (opts.relay) copy.deployedAt = now();
+        if (deploy) {
+          copy.deployedAt = now();
+          Object.assign(deploy, { status: "success", finishedAt: copy.deployedAt });
+        }
         log(ctx, `Live at https://${copy.url}`);
       })
   );
@@ -638,13 +723,8 @@ export async function deleteProject(p) {
   for (const e of Object.keys(proj.envs).filter((x) => x !== "production")) await deleteEnv(p, e);
   const env = proj.envs.production;
   for (const s of Object.values(env.services)) {
-    try {
-      const sb = await sandboxOf(s);
-      if (!["stopped", "exited", "failed"].includes(sb.status)) await sb.stop();
-      await sb.delete();
-    } catch (err) {
-      console.error("delete", s.name, err.message);
-    }
+    await removeSandbox(s);
+    save();
   }
   delete state.projects[p];
   save();

@@ -2,21 +2,34 @@
 
 Spur is a Railway-style PaaS built on Archil. Deploy a web app and PostgreSQL from the CLI, manage both from a service canvas, and fork the whole environment into a writable preview with real data.
 
-## Live demo
+## New project from GitHub
 
-[Open Spur](https://4400-agrhlpa45f275dcilyh2k6fsuq.prod-aws-us-east-1-green.archil.app) and choose **production → Fork environment**. Enter a name and Spur adds the `demo-` prefix. Our public `demo-test` run reached HTTP readiness in **9.6 seconds**.
+Open the [public dashboard](https://4400-agrhlpa45f275dcilyh2k6fsuq.prod-aws-us-east-1-green.archil.app). Choose **guestbook → New project** in the top bar. On an empty local dashboard, select **New project** directly.
 
-1. Open **postgres → Data** in your preview. Run the default SELECT to see inherited notes.
-2. Choose **Use sample INSERT** and **Run query**. Open **web → Open** to see the new note. Check production Data to verify isolation.
-3. Edit **web → Variables → BANNER**, redeploy the guestbook, then choose **Delete environment**.
+1. Keep the prefilled [Spur repository](https://github.com/Xuefeng-Zhu/spur), root directory `examples/guestbook` and **Add PostgreSQL** enabled. Leave the branch blank for the repository default. For a static example, use [MDN’s beginner site](https://github.com/mdn/beginner-html-site-styled), clear the root directory and turn PostgreSQL off.
+2. Choose **Deploy project**. Watch service provisioning, checkout and build logs below the canvas. **Open app** appears after the public HTTPS root returns 2xx. A failed build keeps the project and log tail available for inspection.
+3. Sign a guestbook note, choose **Fork environment**, and open the preview. Your note travels with the database. Sign a second note and verify that only the preview shows it.
+4. Select **web** to inspect deployments, runtime logs and variables. Try changing `BANNER`, then redeploy. Select **postgres → Data** to query notes. **Delete environment** removes the preview. **Delete project** on the project's production canvas removes the whole project including any remaining previews.
 
-Use synthetic data only. Previews are shared publicly and anyone can edit or delete them. There are three slots, three forks per IP per hour and a 30-minute lifetime. The dashboard protects production and pr-1 from writes. Their separate guestbook forms still accept notes.
+GitHub deployments use a shallow clone in a fresh app sandbox on creation and fork. A redeploy fetches the branch again. A `web:` command in `Procfile` overrides the detected start command.
 
-The local worker forks Postgres and deploys the trusted guestbook to a clean web sandbox so the dashboard service and relay credentials stay out of previews. If the worker disconnects, the dashboard switches to read-only access to production and pr-1. See [operations and verification](STATUS.md).
+| Files in the selected directory | Build and start |
+| --- | --- |
+| `package.json` | `npm ci` with a lockfile, otherwise `npm install`. Run the optional build script, then `npm start` or Node with the package entry point. |
+| `requirements.txt` or `pyproject.toml` | Install with pip in a virtual environment. Run `app.py` or `main.py`, or use Uvicorn for a detected FastAPI or Starlette app. Include the server in your dependencies. |
+| `index.html` | Serve the selected directory with Python's HTTP server. |
+
+Listen on all interfaces on `PORT` (8080). With PostgreSQL enabled, `DATABASE_URL` connects through a loopback TLS tunnel. Use a relative directory such as `apps/web`, or leave it blank for the repository root. Only public HTTPS GitHub URLs in owner/repository form are supported. Checkout has a 200 MB repository limit and a 60-second clone timeout. The build has four minutes and HTTPS readiness has three minutes.
+
+### Public demo limits
+
+Use sample data only. Anyone can inspect logs, edit variables, fork or delete a visitor project. Never enter secrets. Visitor projects and guestbook previews use `demo-*` names and share eight sandbox slots. Each web service and database uses one slot. The demo accepts two project submissions and three forks per IP per hour. Projects expire after 30 minutes, including their forks. Guestbook previews expire independently after 30 minutes. The original guestbook production and pr-1 are protected from dashboard changes. Their guestbook forms still accept notes.
+
+The local relay worker keeps Archil credentials off the public dashboard and out of app sandboxes. If the worker disconnects, only the two protected environments remain visible in read-only mode. See [operations and verification](STATUS.md).
 
 ## Why Archil
 
-Each service runs in its own persistent sandbox. A sandbox fork snapshots the running machine's memory and branches its root disk copy-on-write. PostgreSQL already stores its data and WAL on that disk, so a preview starts with the source data without a dump and restore. Spur forks the app and database in parallel, then reconnects the preview app to its own database. [Archil sandbox forks](https://docs.archil.com/compute/sandboxes/introduction#forking-a-sandbox)
+Each service runs in its own persistent sandbox. A sandbox fork snapshots the running machine's memory and branches its root disk copy-on-write. PostgreSQL already stores its data and WAL on that disk, so a preview starts with the source data without a dump and restore. For GitHub projects, Spur provisions clean web compute in parallel with the database fork and connects the rebuilt app to the preview database. [Archil sandbox forks](https://docs.archil.com/compute/sandboxes/introduction#forking-a-sandbox)
 
 Archil gives each exposed service a TLS endpoint. The web app gets a shareable HTTPS URL. Inside its sandbox, the app talks to Postgres over a loopback tunnel that connects to the database's TLS endpoint on port 443. Postgres requires password authentication. [Archil sandbox ports](https://docs.archil.com/compute/sandboxes/introduction#hosting-network-services)
 
@@ -46,7 +59,28 @@ Archil gives each exposed service a TLS endpoint. The web app gets a shareable H
 
 Use Node.js 22 or newer and `tar`. Supply `ARCHIL_API_KEY` through your shell environment or secret manager. In the provided proxy/CA workspace, the key is injected on the wire. Run `source devenv.sh` before every Node.js invocation there and keep the preinstalled patched SDK.
 
-On a fresh checkout:
+In the configured workspace use the existing dependencies.
+
+```sh
+source devenv.sh
+export PATH="$PWD/bin:$PATH"
+export SPUR_SANDBOX_LIMIT=20  # use your account limit
+npm test
+npm --prefix web run build
+node src/server.js
+```
+
+Alternatively, deploy from the CLI in a shell with the same configuration.
+
+```sh
+spur init --repo https://github.com/Xuefeng-Zhu/spur --root examples/guestbook --postgres
+spur init --repo https://github.com/mdn/beginner-html-site-styled
+spur envs
+```
+
+Use `--branch <name>` to select a branch. Each init creates a new project and prints its ID with the deployment logs. Set `SPUR_PROJECT` to the ID before running project-specific commands.
+
+On a fresh checkout without the preinstalled SDK, you can also deploy local source.
 
 ```bash
 npm install
@@ -91,6 +125,6 @@ The two sandbox forks run concurrently. The preview inherited existing notes, an
 
 ## Limitations
 
-- Archil Free allows five concurrent sandboxes. A web service and Postgres take two slots per environment. A fork needs room for both preview sandboxes. [Archil pricing and limits](https://archil.com/pricing)
+- The default local concurrency limit is five. A web service and Postgres take two slots per environment. A fork needs room for all preview sandboxes. [Archil pricing and limits](https://archil.com/pricing)
 - Deploys and forks are triggered manually. Git webhooks and automatic pull request previews are pending.
 - The full operator dashboard and SQL endpoint bind to loopback by default and are for a trusted local operator. Spur stores control-plane state on disk and has no dashboard authentication.

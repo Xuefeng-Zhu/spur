@@ -24,8 +24,12 @@ async function job(res, fn, result = () => ({ ok: true })) {
 app.get("/api/state", (req, res) => res.json(S.publicState()));
 if (!demo) {
   app.post("/api/projects", (req, res) =>
-    job(res, () => S.createProject(req.body.name), (project) => S.listProjects()[project.id])
+    job(res, () => Object.hasOwn(req.body, "repo") ? S.initRepo(req.body) : S.createProject(req.body.name), (project) => S.listProjects()[project.id])
   );
+  app.get("/api/projects/:p/envs/:e/services/:s/build-logs", (req, res) => {
+    try { res.json(S.buildLogs(req.params.p, req.params.e, req.params.s)); }
+    catch { res.sendStatus(404); }
+  });
   app.delete("/api/projects/:p", (req, res) => job(res, () => S.deleteProject(req.params.p)));
   app.post("/api/projects/:p/envs/:e/postgres", (req, res) => job(res, () => S.addPostgres(req.params.p, req.params.e, req.body.name || "postgres")));
   app.post("/api/projects/:p/envs/:e/services", (req, res) => {
