@@ -40,6 +40,8 @@ export function validate({ action, env, data }, envs) {
   const only = (...keys) => Object.keys(data).every(k => keys.includes(k));
   if (action === "fork" && only("name") && preview(data.name)) return;
   if (!owned(target)) return "Protected environment";
+  if (action === "rollback" && only("id") && expires(target) > Date.now() &&
+      target.services?.web?.deploys?.some(d => d.id === data.id && d.status === "success" && d.checkpoint)) return;
   if (action === "delete" && only()) return;
   if (expires(target) <= Date.now()) return "Preview expired";
   if (action === "redeploy" && only()) return;
@@ -76,9 +78,12 @@ export function validateJob(job, projects) {
   const target = projects[project];
   if (!visitor(target) || project !== target.id) return "Protected project";
   if (action === "remove" && only()) return;
+  if (action === "link" && only("enabled") && typeof data.enabled === "boolean" && expires(target) > Date.now()) return;
   const current = target.envs[env];
   if (!current || current.name !== env || !current.relay) return "Unknown environment";
-  if (action === "delete" && owned(current) && only()) return;
+  if (action === "rollback" && only("id") && expires(target) > Date.now() &&
+      current.services.web?.deploys?.some(d => d.id === data.id && d.status === "success" && d.sha)) return;
+  if (action === "delete" && (owned(current) || current.pr) && only()) return;
   if (expires(target) <= Date.now()) return "Project expired";
   if (action === "fork" && only("name", "branch") && preview(data.name))
     return repoError({ repo: target.repository.repo, branch: data.branch });

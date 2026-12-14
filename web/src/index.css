@@ -851,3 +851,16 @@ textarea.input {
   margin-top: 12px;
   height: min(24vh, 220px);
 }
+.deploy-list li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  font-size: 13px;
+  padding: 12px 4px;
+  border-bottom: 1px solid var(--border);
+}
+.deploy-list p { margin-bottom: 5px; }
+.deploy-list code { color: var(--blue); }
+.deploy-list .btn-ghost { font-size: 12px; border: 1px solid var(--border); }
+.log-line time { flex-shrink: 0; }

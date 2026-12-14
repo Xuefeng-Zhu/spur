@@ -8,7 +8,7 @@ The server holds eight pending jobs at most. Browser requests get a job ID and p
 
 Forks of the shared guestbook clone the database, rotate its admin password, disable reader login on the clone and install the local `examples/guestbook` in a clean web sandbox. GitHub projects instead clone the selected branch in clean web compute and rotate the fork’s application password when PostgreSQL is present. The public app uses the non-superuser `spur_app` role. This prevents inheriting the production dashboard, relay token or a live tunnel back to the parent. Local directory deployments in operator mode still snapshot both machines. Keep demo data synthetic. The existing production and pr-1 guestbook services were left untouched and still accept form posts. New guestbooks cap POST bodies at 4096 bytes.
 
-- Choose **guestbook → New project** to deploy a public GitHub repository. The worker verifies public metadata and size, then runs a shallow clone, build detection and start inside the app sandbox. GitHub projects require public HTTPS 2xx readiness. Build failures retain the log tail and resources until deletion or expiry.
+- Choose **guestbook → New project** to deploy a public GitHub repository. The worker verifies public metadata and size, then runs a shallow clone, build detection and start inside the app sandbox. GitHub projects require public HTTPS 2xx readiness. Build failures retain the log tail. Failed candidates are collected and a previously healthy web release stays live.
 - Both relay peers check project ownership and allowed operations. Worker-created GitHub projects support deletion, forks, redeploy and up to 20 public variables (120 characters each). Edits on shared guestbook previews remain limited to BANNER. The dashboard masks variable values, but visitor code can display them.
 - GitHub repositories are limited to 200 MB, clones to 60 seconds, builds to four minutes and readiness to three minutes. GitHub API outages or anonymous rate limits can prevent new deployments.
 - Data supports one limited notes SELECT (200 rows) and literal INSERT, UPDATE and DELETE on preview notes. SQL uses a 3-second statement timeout. Protected environments use existing restricted reader accounts.
@@ -32,6 +32,26 @@ node scripts/verify-demo.mjs "$SPUR_PUBLIC_URL"
 ```
 
 The launcher detaches with `setsid` and writes to `.spur/worker.log`. For foreground operation use `node scripts/relay-worker.mjs`. A Linux abstract socket prevents duplicate workers. To restart after worker changes, stop the process identified by `.spur/worker.pid` when idle, then run the launcher. Keep this machine running through judging.
+
+## GitHub automation, Dockerfiles and rollback · December 14, 2026
+
+Tested in Chromium at the public dashboard with two disposable projects. The creating browser linked the GitHub guestbook. Only the local operator enabled a temporary per-project secret for signed fixtures. The public server received verification keys in memory over the authenticated relay, verified the raw JSON and queued normalized events. An invalid signature returned 401 and signed events returned 202. No GitHub resources were created or modified.
+
+| Public check | Elapsed | Result |
+| --- | ---: | --- |
+| Create Spur guestbook with Postgres | 16.9 s | HTTPS 200 at `b6720bf7` |
+| Signed push to `main` | 12.4 s | `97368008`, new subject and trigger in history, changed banner served |
+| Signed PR #731 open | 17.0 s | `pr-731` at `b6720bf7`, title and link, inherited production note |
+| Synchronize on a second PR run | 14.0 s | Updated to `97368008`, retained preview-only note |
+| Signed close | 13.8 s | Removed preview including DB, app and checkpoint, including queue wait behind a poll deployment |
+| Click Rollback | 4.3 s | 3.9 s engine time, `b6720bf7` and original Holiday Guestbook banner restored, later note preserved |
+| [GoogleCloudPlatform/nodejs-docs-samples](https://github.com/GoogleCloudPlatform/nodejs-docs-samples/tree/42ecb4a279a87430d95ffdaeaa25a92eff47a883/run/helloworld), `run/helloworld` | 28.2 s | Dockerfile on `node:20-slim`, public HTTPS 200 with “Hello World!” |
+
+Times include browser or fixture submission through the live dashboard state. The push fixture deliberately selected an older reachable commit. Read-only REST polling saw the real `main` SHA and reconciled it back to `b6720bf7` (11.7 s engine time in the first run). Both GitHub endpoints supplied ETags. Offline tests cover 304 reuse, exhausted quota, incomplete and paginated PR lists, event mapping, signature checks, history ordering and Dockerfile parsing. No real GitHub webhook delivery or live rate exhaustion was attempted.
+
+The installed `disk` SDK exposes `images.build({ dockerfile, context })`. Its context upload failed here with an invalid content-length header. Spur instead uses [OCI base images](https://docs.archil.com/compute/sandboxes/images) and replays the [documented subset](README.md#dockerfile-support) in fresh compute. The worker transfers a bounded tarball between isolated VMs without extracting it locally. The SDK's stopped sandbox [fork operation](https://docs.archil.com/api-reference/sandboxes/fork-sandbox) worked. Checkpoints contain app build disks only. History privately stores release variables. The dashboard switches URLs after health succeeds, then releases superseded compute. The old URL is not a stable alias. A separate local directory app served its first version again after a 3.5 s checkpoint rollback.
+
+Deleted both projects, their previews and the isolated probe sandboxes. Archil inventory returned to eight entries with no test IDs. Only guestbook production and pr-1 remained in Spur. Six gitignored 1440×900 screenshots are in `design-shots/public-f5-{linked,push,pr,sync,rollback,dockerfile}.png`.
 
 ## GitHub project verification, December 14, 2026
 

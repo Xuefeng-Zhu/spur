@@ -1,5 +1,6 @@
+import { webhook } from "./github.js";
 import express from "express";
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { isIP } from "node:net";
 import { validateJob, capacity, fixed, slots, demoName } from "./policy.js";
 import { projectId } from "./repository.js";
@@ -55,8 +56,21 @@ export function install(app) {
       return res.sendStatus(401);
     next();
   }, express.json({ limit: "512kb" }));
+  let secrets = {};
+  const owner = id => createHmac("sha256", token).update("owner/" + id).digest("base64url");
+  function queueJob(job) {
+    const id = randomUUID();
+    jobs.set(id, { id, ...job, until: Date.now() + 600000 });
+    wake?.();
+    return id;
+  }
+  webhook(app, () => secrets, () => demo.publicState().projects, job => {
+    if (!demo.publicState().online || pending().length >= 8 || jobs.size >= 256) return false;
+    return queueJob(job);
+  });
   app.post("/api/relay/push", (req, res) => {
     const { state, log, id, result } = req.body;
+    if (req.body.secrets) secrets = req.body.secrets;
     demo.update(state, log);
     const job = jobs.get(id);
     if (job && !job.result && result) finish(job, result);
@@ -132,13 +146,18 @@ export function install(app) {
         if (busy) return deny(busy, 429);
         if (limit(req, res, action, action === "create" ? 2 : 3, 3600000)) return;
       }
-      const id = randomUUID();
-      jobs.set(id, { id, ...job, until: Date.now() + 600000 });
-      wake?.();
-      res.status(202).json({ job: id });
+      const cookie = "spur-" + project;
+      if (action === "link" && !req.get("cookie")?.split(/;\s*/).includes(cookie + "=" + owner(project)))
+        return deny("Only the browser that created this project can change its GitHub link.");
+      if (action === "create") res.cookie(cookie, owner(project), {
+        secure: true, httpOnly: true, sameSite: "strict", maxAge: 1800000, path: "/api/projects/" + project,
+      });
+      res.status(202).json({ job: queueJob(job) });
     };
   }
   app.post("/api/projects", submit("create"));
+  app.post("/api/projects/:project/link", submit("link"));
+  app.post(base + "/services/web/rollback", submit("rollback"));
   app.delete("/api/projects/:project", submit("remove"));
   app.post(base + "/fork", submit("fork"));
   app.delete(base, submit("delete"));

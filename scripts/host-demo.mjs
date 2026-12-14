@@ -18,7 +18,7 @@ async function host() {
     if (sb.status !== "running") throw Error();
     stage = "uploading dashboard";
     const archive = execFileSync("tar", ["czf", "-", "src/server.js", "src/demo.js",
-      "src/demo-query.js", "src/relay.js", "src/policy.js", "src/repository.js", "demo/state.json", "demo/package.json", "web/dist"]);
+      "src/github.js", "src/demo-query.js", "src/relay.js", "src/policy.js", "src/repository.js", "demo/state.json", "demo/package.json", "web/dist"]);
     await run(`mkdir -p ${dir}`);
     await sb.files.uploadFile(archive, dir + "/upload.tgz");
     stage = "installing demo dependencies";

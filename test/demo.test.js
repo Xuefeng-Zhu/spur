@@ -61,7 +61,8 @@ test("browser state omits database credentials, hosts and raw logs", async () =>
   process.env.SPUR_DATA_DIR = dir;
   try {
     writeFileSync(join(dir, "state.json"), JSON.stringify({ projects: {
-      example: { host: "private", password: "private", logs: ["private"], vars: { BANNER: "private" } },
+      example: { host: "private", password: "private", logs: ["private"], vars: { BANNER: "private" },
+        webhookSecret: "private", resources: ["private"], deploys: [{ snapshotId: "private", savedVars: { TOKEN: "private" } }] },
     }}));
     const engine = await import("../src/engine.js");
     assert(!JSON.stringify(engine.publicState()).includes("private"));

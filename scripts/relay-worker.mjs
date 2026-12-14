@@ -1,10 +1,11 @@
+import { scheduler } from "../src/github.js";
 import { readFileSync, writeFileSync, renameSync, existsSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as engine from "../src/engine.js";
 import { cleanup } from "./relay-cleanup.mjs";
-import { owned, fixed, visitor, capacity, validateJob, slots, permittedSQL } from "../src/policy.js";
+import { owned, fixed, expires, visitor, capacity, validateJob, slots, permittedSQL } from "../src/policy.js";
 
 const guestbookId = "guestbook";
 const source = { dir: "examples/guestbook" };
@@ -42,7 +43,7 @@ async function post(route, payload) {
   const response = await fetch(new URL("/api/relay/" + route, base), {
     method: "POST", redirect: "error", signal: AbortSignal.timeout(20000),
     headers: { authorization: "Bearer " + token, "content-type": "application/json" },
-    body: JSON.stringify(payload),
+    body: JSON.stringify(payload.state ? { ...payload, secrets: engine.webhookKeys(true) } : payload),
   });
   if (!response.ok) throw Error("Relay unavailable");
   return response.json();
@@ -53,7 +54,7 @@ async function post(route, payload) {
 function tail(project, env, key) {
   const logs = engine.buildLogs(project, env, key).slice(-25);
   return logs.map(({ t, line }) => {
-    if (line.startsWith("ERROR ") && !/^ERROR (?:command failed|Public URL|Root directory|Repository|GitHub|Expected a directory)/.test(line))
+    if (line.startsWith("ERROR ") && !/^ERROR (?:Dockerfile|command failed|Public URL|Root directory|Repository|GitHub|Expected a directory)/.test(line))
       line = "ERROR Deployment failed. Check the preceding output.";
     return { t, line: line.replace(/[a-f0-9-]{36}/g, "[sandbox]").replace(/[\x00-\x1f]/g, " ").slice(-240) };
   });
@@ -63,7 +64,7 @@ function snapshot() {
   const projects = {};
   for (const p of visibleProjects()) {
     const { id, name, repository, createdAt, postgres, relay } = p;
-    projects[id] = { id, name, createdAt, repository, postgres, relay, envs: snapshotEnvs(p) };
+    projects[id] = { linked: !!p.linked, id, name, createdAt, repository, postgres, relay, envs: snapshotEnvs(p) };
   }
   return { demo: true, projects };
 }
@@ -80,20 +81,20 @@ function snapshotEnvs(p) {
       const { type, status, sandboxStatus, deployedAt, forkSeconds } = svc;
       const cache = svc.sandboxId;
       services[key] = {
-        name: key, type, status, sandboxStatus, deployedAt, forkSeconds,
-        url: key === "web" && /^8080-[a-z0-9.-]+\.archil\.app$/.test(svc.url) ? svc.url : undefined,
+        name: key, port: svc.port, type, status, sandboxStatus, deployedAt, forkSeconds,
+        url: key === "web" && /^[0-9]{1,5}-[a-z0-9.-]+\.archil\.app$/.test(svc.url) ? svc.url : undefined,
         source: visitor(p) && key === "web" ? svc.source : undefined,
         vars: visitor(p) ? svc.vars : relay && svc.vars?.BANNER ? { BANNER: "••••" } : {},
         runtimeLogs: runtime.get(cache) || "",
         logs: visitor(p) ? tail(p.id, name, key) : progress.get(name + "/" + key) || [],
-        deploys: svc.deploys?.slice(0, 4).map(({ id, status, startedAt, finishedAt, seconds }) =>
-          ({ id, status, startedAt, finishedAt, seconds, source: visitor(p) ? p.repository.repo.slice("https://github.com/".length) : "guestbook" })),
+        deploys: svc.deploys?.map(({ id, status, startedAt, finishedAt, seconds, trigger, sha, message, docker, checkpoint }) =>
+          ({ id, status, startedAt, finishedAt, seconds, trigger, sha, message, docker, checkpoint, source: visitor(p) ? p.repository.repo.slice("https://github.com/".length) : "guestbook" })),
       };
     }
     const status = ["forking", "deleting", "failed"].includes(env.status) ? env.status :
       Object.values(services).find(s => (s.sandboxStatus || s.status) !== "running")?.sandboxStatus ||
       Object.values(services).find(s => s.status !== "running")?.status || "running";
-    visible[name] = { name, createdAt, forkedFrom, forkSeconds, readySeconds, relay, services, status };
+    visible[name] = { pr: env.pr, name, createdAt, forkedFrom, forkSeconds, readySeconds, relay, services, status };
   }
   return visible;
 }
@@ -132,9 +133,25 @@ engine.bus.on("log", ({ project: pid, env, service, t, line }) => {
   post("push", { log }).catch(() => {});
 });
 
+async function change(project, event, signed = false) {
+  const projects = engine.listProjects();
+  const p = projects[project];
+  if (!visitor(p) || !p.linked || expires(p) <= Date.now()) throw Error("Unavailable project");
+  if (event.trigger === "PR" && !event.closed) {
+    const busy = capacity(projects, [{ project, action: "fork", data: { name: "pr-" + event.number } }]);
+    if (busy) throw Error(busy);
+  }
+  await engine.applyEvent(project, event, signed);
+}
+const pollGithub = scheduler(engine, visitor, change);
+
 async function execute(job) {
   const { project, action, env, data } = job;
   const projects = engine.listProjects();
+  if (action === "github") {
+    await change(project, data, true);
+    return { ok: true };
+  }
   const error = validateJob(job, projects) || (["create", "fork"].includes(action) && capacity(projects, [job]));
   if (error) return { error };
   if (action === "create") {
@@ -158,6 +175,8 @@ async function execute(job) {
     const { name, forkSeconds, readySeconds } = await engine.forkEnv(project, env, data.name, { relay: true, ...(guestbook ? source : { branch: data.branch }) });
     return { name, forkSeconds, readySeconds };
   }
+  if (action === "link") await engine.setLink(project, data.enabled);
+  if (action === "rollback") await engine.rollback(project, env, "web", data.id);
   if (action === "delete") await engine.deleteEnv(project, env);
   if (action === "redeploy") await engine.deployApp(project, env, "web", guestbook ? source : undefined);
   if (action === "vars") await engine.setVars(project, env, "web", data.vars);
@@ -216,9 +235,12 @@ let delay = 1000;
 for (;;) {
   try {
     await cleanup(engine);
+    busy = true;
+    await pollGithub();
+    busy = false;
     await post("push", { state: snapshot() });
     const job = await post("poll", {});
-    if (job.id && ["create","remove","fork","redeploy","delete","vars","sql"].includes(job.action)) {
+    if (job.id && ["github","link","rollback","create","remove","fork","redeploy","delete","vars","sql"].includes(job.action)) {
       busy = true;
       const result = await handle(job);
       await post("push", { id: job.id, result, state: snapshot() });

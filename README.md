@@ -21,15 +21,40 @@ GitHub deployments use a shallow clone in a fresh app sandbox on creation and fo
 
 Listen on all interfaces on `PORT` (8080). With PostgreSQL enabled, `DATABASE_URL` connects through a loopback TLS tunnel. Use a relative directory such as `apps/web`, or leave it blank for the repository root. Only public HTTPS GitHub URLs in owner/repository form are supported. Checkout has a 200 MB repository limit and a 60-second clone timeout. The build has four minutes and HTTPS readiness has three minutes.
 
+### Link a branch
+
+On the production canvas of a deployed repository, choose **Link GitHub**. Spur watches the branch selected at creation, resolving an empty branch to the repository default. Click the linked indicator to disconnect. In the demo only the creating browser can change the link, using a project-scoped cookie. Visitor links use polling and expire with the project. The shared guestbook shows read-only link status.
+
+- A push deploys the exact commit into fresh compute. Spur keeps the previous app available while building, then switches the dashboard link after a public HTTPS 2xx and removes the old instance. **Each release has a new URL.** Existing bookmarks do not follow the switch.
+- Opening or reopening a PR against the branch creates `pr-N`. Choose it in the environment switcher to see its title and GitHub link. The app runs the head SHA against a writable copy of production Postgres. Synchronizing updates the app and preserves preview data. Closing deletes the managed preview. A manually created environment with the same name is left alone.
+- **Only link trusted repositories with disposable data.** PR code, including contributions from forks, can read copied data and app variables. Disconnecting stops reconciliation and leaves existing previews for manual cleanup or demo expiry.
+- The relay worker polls public GitHub REST endpoints about every 45–55 seconds between jobs. The local dashboard polls its own non-relay projects. Both use ETags and back off near the anonymous quota or on throttling. Long jobs and rate limits delay updates. A partial PR list never triggers deletion.
+
+For faster updates on an operator project, linking also generates a per-project `webhookSecret` in the private, gitignored `.spur/state.json`. Configure GitHub to send push and pull request events as `application/json` to `https://<your-ingress>/api/github/webhook` with that secret. Expose only this path through your HTTPS ingress. Keep the unauthenticated operator dashboard private. Spur verifies `X-Hub-Signature-256` over the exact request bytes and queues matching changes. Unlinking discards the secret. Spur makes no writes to GitHub.
+
+### Dockerfile support
+
+Detection checks the selected GitHub directory for `Dockerfile` first, then a Procfile web command, then Node, Python or static files. Try [Google Cloud's Node samples](https://github.com/GoogleCloudPlatform/nodejs-docs-samples) with root `run/helloworld` and PostgreSQL off.
+
+Spur replays a single stage on an [Archil public OCI image](https://docs.archil.com/compute/sandboxes/images) from `FROM`. It transfers the selected directory, runs shell or JSON `RUN`, plain-path `COPY` (including simple stars), literal `WORKDIR` and unquoted `ENV KEY=value` in order, and starts the final shell or JSON `CMD` as a service. The last single TCP `EXPOSE` sets the service port and injected `PORT`, defaulting to 8080. Spur variables take priority. Images need a working shell and standard file tools. Postgres also needs socat or an apt/apk installation path.
+
+This subset has no Docker daemon, layer cache, base entrypoint, build arguments, multi-stage builds, COPY flags, BuildKit mounts, variable substitution in paths or .dockerignore filtering. Keep sensitive files out of the entire context. Unsupported instructions fail the build. Include an explicit CMD.
+
+### Deployments and rollback
+
+Open **web → Deployments** for the newest 20 attempts, including time, trigger, Git SHA and subject when available, and duration. **Rollback** on an earlier success restores that app and its saved variables as another deployment. PostgreSQL stays live and retains subsequent writes. Review schema compatibility before rolling back.
+
+Spur stops the built sandbox before wiring database credentials, retaining its disk checkpoint. Each release cold-boots a [writable fork](https://docs.archil.com/api-reference/sandboxes/fork-sandbox) of that checkpoint and checks HTTP readiness. Rollback reuses the saved disk without a build. SHA-only records can be rebuilt. Old records with neither checkpoint nor SHA cannot be restored. Allow one additional running slot during replacement and storage for retained disks. Deleting an environment removes its release sandboxes and checkpoints.
+
 ### Public demo limits
 
-Use sample data only. Anyone can inspect logs, edit variables, fork or delete a visitor project. Never enter secrets. Visitor projects and guestbook previews use `demo-*` names and share eight sandbox slots. Each web service and database uses one slot. The demo accepts two project submissions and three forks per IP per hour. Projects expire after 30 minutes, including their forks. Guestbook previews expire independently after 30 minutes. The original guestbook production and pr-1 are protected from dashboard changes. Their guestbook forms still accept notes.
+Use sample data only. Anyone can inspect logs, edit variables, fork or delete a visitor project. Never enter secrets. Visitor projects and guestbook previews use `demo-*` names and share eight service slots, including automatic PR previews. Each web service and database uses one slot. The demo accepts two project submissions and three forks per IP per hour. Projects expire after 30 minutes, including their forks. Guestbook previews expire independently after 30 minutes. The original guestbook production and pr-1 are protected from dashboard changes. Their guestbook forms still accept notes.
 
 The local relay worker keeps Archil credentials off the public dashboard and out of app sandboxes. If the worker disconnects, only the two protected environments remain visible in read-only mode. See [operations and verification](STATUS.md).
 
 ## Why Archil
 
-Each service runs in its own persistent sandbox. A sandbox fork snapshots the running machine's memory and branches its root disk copy-on-write. PostgreSQL already stores its data and WAL on that disk, so a preview starts with the source data without a dump and restore. For GitHub projects, Spur provisions clean web compute in parallel with the database fork and connects the rebuilt app to the preview database. [Archil sandbox forks](https://docs.archil.com/compute/sandboxes/introduction#forking-a-sandbox)
+Each service runs in its own persistent sandbox. A sandbox fork snapshots the running machine's memory and branches its root disk copy-on-write. PostgreSQL already stores its data and WAL on that disk, so a preview starts with the source data without a dump and restore. For GitHub projects, Spur forks the database and connects a clean app build to the preview database. [Archil sandbox forks](https://docs.archil.com/compute/sandboxes/introduction#forking-a-sandbox)
 
 Archil gives each exposed service a TLS endpoint. The web app gets a shareable HTTPS URL. Inside its sandbox, the app talks to Postgres over a loopback tunnel that connects to the database's TLS endpoint on port 443. Postgres requires password authentication. [Archil sandbox ports](https://docs.archil.com/compute/sandboxes/introduction#hosting-network-services)
 
@@ -126,5 +151,4 @@ The two sandbox forks run concurrently. The preview inherited existing notes, an
 ## Limitations
 
 - The default local concurrency limit is five. A web service and Postgres take two slots per environment. A fork needs room for all preview sandboxes. [Archil pricing and limits](https://archil.com/pricing)
-- Deploys and forks are triggered manually. Git webhooks and automatic pull request previews are pending.
 - The full operator dashboard and SQL endpoint bind to loopback by default and are for a trusted local operator. Spur stores control-plane state on disk and has no dashboard authentication.

@@ -1,3 +1,4 @@
+import { webhook, scheduler } from "./github.js";
 import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,7 +9,25 @@ const app = express();
 if (demo) {
   app.disable("x-powered-by");
   (await import("./relay.js")).install(app);
-} else app.use(express.json({ limit: "1mb" }));
+} else {
+  const queue = [];
+  webhook(app, () => S.webhookKeys(false), S.listProjects, job => queue.length < 32 && queue.push(job));
+  const poll = scheduler(S, p => !p.relay, S.applyEvent);
+  let busy = false;
+  setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      if (!queue.length) await poll();
+      else await S.withStateWrite(() => {
+        const { project, data } = queue.shift();
+        return S.applyEvent(project, data, true);
+      });
+    } catch (err) { console.warn("GitHub job deferred", err.name); }
+    finally { busy = false; }
+  }, 2000);
+  app.use(express.json({ limit: "1mb" }));
+}
 const root = path.dirname(fileURLToPath(import.meta.url));
 
 // Job progress is streamed over SSE while the request waits for the outcome.
@@ -30,6 +49,9 @@ if (!demo) {
     try { res.json(S.buildLogs(req.params.p, req.params.e, req.params.s)); }
     catch { res.sendStatus(404); }
   });
+  app.post("/api/projects/:p/link", (req, res) => job(res, () => S.setLink(req.params.p, req.body.enabled, true)));
+  app.post("/api/projects/:p/envs/:e/services/:s/rollback", (req, res) =>
+    job(res, () => S.rollback(req.params.p, req.params.e, req.params.s, req.body.id)));
   app.delete("/api/projects/:p", (req, res) => job(res, () => S.deleteProject(req.params.p)));
   app.post("/api/projects/:p/envs/:e/postgres", (req, res) => job(res, () => S.addPostgres(req.params.p, req.params.e, req.body.name || "postgres")));
   app.post("/api/projects/:p/envs/:e/services", (req, res) => {

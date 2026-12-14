@@ -60,7 +60,7 @@ function Picker({ label, value, items, onChange, icon, onNew }) {
   return <Select value={value} onValueChange={v => v === "+new" ? onNew() : onChange(v)}>
     <SelectTrigger aria-label={label}>{icon}<SelectValue /></SelectTrigger>
     <SelectContent position="popper" align="start">
-      {items.map(item => <SelectItem key={item.id || item.name} value={item.id || item.name}>{item.name}</SelectItem>)}
+      {items.map(item => <SelectItem key={item.id || item.name} value={item.id || item.name}>{item.name}{item.pr && " · " + (item.pr.title.length > 36 ? item.pr.title.slice(0, 35) + "…" : item.pr.title)}</SelectItem>)}
       {onNew && <SelectItem className="border-t mt-1 text-primary" value="+new"><span className="flex items-center gap-2"><Plus size={15}/>New project</span></SelectItem>}
     </SelectContent>
   </Select>;
@@ -185,6 +185,7 @@ function App() {
                 {env.forkedFrom && <p><GitBranch size={14} /> Forked from <button className="text-link" onClick={() => selectEnv(env.forkedFrom)}>{env.forkedFrom}</button></p>}
               </div>
               <div className="canvas-actions">
+                {demo && !project.repository && <span className="text-xs text-zinc-400" title="Managed by the operator"><Github size={14} className="inline"/> {project.linked ? "Linked" : "Unlinked"}</span>}
                 <button className="btn-ghost add-service" disabled={demo} title={demo ? "Adding services is unavailable in the public demo" : undefined} onClick={() => setModal("new")}><Plus size={16} /> Add service</button>
                 <button className="btn-fork" onClick={() => setModal("fork")} disabled={!canFork}>
                   <GitFork size={17} /> Fork environment
@@ -207,7 +208,7 @@ function App() {
                 } catch (err) { setError(err.message); }
               }}><Trash2 size={14}/> Delete project</button>
             </div>}
-            {env.forkedFrom && env.status !== "forking" && <div className="environment-footer">
+            {env.forkedFrom && (!env.pr || !project.linked) && env.status !== "forking" && <div className="environment-footer">
               <button className="btn-ghost" {...(locked && readOnly)} onClick={async () => {
                 if (!confirm(`Delete ${env.name} and its services?`)) return;
                 try {
@@ -275,6 +276,16 @@ function useBuildLogs(project, env, svc, demo) {
 
 function BuildStatus({ project, env, demo, logs }) {
   const { web, postgres } = env.services;
+  const [linking, setLinking] = useState(false);
+  const latest = web?.deploys?.[0];
+  async function link() {
+    setLinking(true);
+    try {
+      await api("POST", "/api/projects/" + project.id + "/link", { enabled: !project.linked });
+      toast.success(project.linked ? "GitHub disconnected" : "Watching pushes and pull requests");
+    } catch (err) { toast.error(err.message); }
+    finally { setLinking(false); }
+  }
   const svc = web || postgres;
   const saved = useBuildLogs(project.id, env, svc, demo);
   const failed = svc?.status === "failed" || env.status === "failed";
@@ -290,10 +301,20 @@ function BuildStatus({ project, env, demo, logs }) {
     <div className="timeline-title">
       <h2><Github size={17}/>{project.repository.repo.slice("https://github.com/".length)}</h2>
       <span className="lineage"><GitBranch size={14}/>{web?.source?.branch || project.repository.branch || "Default branch"}</span>
+      {env.pr ? <a href={env.pr.url} className="text-link" target="_blank" rel="noreferrer">#{env.pr.number} {env.pr.title} ↗</a>
+        : !env.forkedFrom && <button className="btn-ghost" onClick={link} disabled={linking || !live && !project.linked}
+          title={project.linked ? "Disconnect automatic deploys and PR previews" : "Deploy pushes and run PR code with a copy of your data and variables"}>
+          {linking ? <Loader2 size={14} className="animate-spin"/> : project.linked ? <Dot status="running"/> : <Github size={14}/>}
+          {project.linked ? (demo ? "Linked · polling" : "Linked · disconnect") : "Link GitHub"}
+        </button>}
+      {latest?.docker && <Badge variant="outline">Dockerfile</Badge>}
+      {!live && web?.url && web.status === "deploying" && <a className="text-link" href={"https://" + web.url} target="_blank" rel="noreferrer">Open previous app ↗</a>}
+      {live && latest?.status === "failed" && <strong className="text-red-300">Build failed · previous app live</strong>}
       {live ? <a className="btn-primary ml-auto" href={"https://" + web.url} target="_blank" rel="noreferrer"><ExternalLink size={14}/>Open app</a>
         : failed ? <strong role="alert" className="ml-auto text-red-300">Deployment failed</strong>
         : <span className="total"><Loader2 size={15} className="animate-spin"/>{web ? "Deploying web" : "Provisioning services"}</span>}
     </div>
+    {!project.linked && !env.forkedFrom && live && <p className="mt-2 text-xs text-zinc-400">Linking deploys pushes and runs pull requests with a copy of your data and variables. Only link repositories you trust.</p>}
     {!live && <LogBox ref={ref} lines={lines} empty="Waiting for deployment logs…"/>}
   </section>;
 }
@@ -342,7 +363,13 @@ function Panel({ locked, demo, project, env, svc, logs, onClose }) {
       {error && <p className="field-error" role="alert">{error}</p>}
       {tabs.map(t => (
         <TabsContent key={t} value={t} className="min-h-0 overflow-auto p-5">
-          {t === "deployments" && <Deployments project={project.id} svc={svc} env={env} logs={logs} />}
+          {t === "deployments" && <Deployments disabled={locked || deploying || svc.status === "deploying"} rollback={async id => {
+            setDeploying(true);
+            setError("");
+            try { await api("POST", base + "/rollback", { id }); toast.success("App restored"); }
+            catch (err) { setError(err.message); }
+            finally { setDeploying(false); }
+          }} project={project.id} svc={svc} env={env} logs={logs} />}
           {t === "variables" && <Variables custom={!!project.repository} locked={locked} demo={demo} base={base} svc={svc} env={env} />}
           {t === "logs" && <RuntimeLogs base={base} />}
           {t === "data" && <Data preview={demo && !locked} demo={demo} base={base} key={env.name} />}
@@ -355,7 +382,7 @@ function Panel({ locked, demo, project, env, svc, logs, onClose }) {
   );
 }
 
-function Deployments({ project, svc, env, logs }) {
+function Deployments({ project, svc, env, logs, disabled, rollback }) {
   const saved = useBuildLogs(project, env, svc, svc.runtimeLogs != null);
   const mine = useMemo(() => {
     const live = logs.filter((l) => l.project === project && l.env === env.name && l.service === svc.name);
@@ -367,16 +394,24 @@ function Deployments({ project, svc, env, logs }) {
   useEffect(() => { ref.current?.lastElementChild?.scrollIntoView({block:"nearest"}); }, [mine.length]);
   return (
     <div className="space-y-4">
-      <Table>
-        <TableHeader><TableRow><TableHead>Deployment</TableHead><TableHead>Source</TableHead><TableHead>Duration</TableHead></TableRow></TableHeader>
-        <TableBody>
-          {(svc.deploys || []).slice(0, 4).map(d => <TableRow key={d.id}>
-            <TableCell title={d.status}><Dot status={d.status === "success" ? "running" : d.status === "building" ? "deploying" : "failed"} /> {d.id}</TableCell>
-            <TableCell>{d.source} {d.note}</TableCell>
-            <TableCell>{d.seconds != null ? time(d.seconds) : d.status}</TableCell>
-          </TableRow>)}
-        </TableBody>
-      </Table>
+      {svc.deploys?.some(d => d.checkpoint || d.sha) && <p className="text-xs text-zinc-400">Rollback restores the app and its variables. Database changes are preserved.</p>}
+      <ol className="deploy-list">
+        {(svc.deploys || []).map(d => <li key={d.id}>
+          <Dot status={d.status === "success" ? "running" : d.status === "building" ? "deploying" : "failed"}/>
+          <div className="min-w-0">
+            <p className="truncate" title={d.message}>{d.message || d.source} {d.note}</p>
+            <div className="flex flex-wrap gap-x-2 text-xs text-zinc-400">
+              <code title={d.sha}>{d.sha?.slice(0, 8) || d.id}</code>
+              <span>{d.trigger || "manual"}</span>
+              <time title={d.startedAt}>{new Date(d.startedAt).toLocaleString()}</time>
+              <span>{d.seconds != null ? time(d.seconds) : d.status}</span>
+            </div>
+          </div>
+          {(d.checkpoint || d.sha) && d.status === "success" && (d === svc.deploys.find(item => item.status === "success")
+            ? <span className="text-xs text-emerald-300">Current</span>
+            : <button className="btn-ghost" disabled={disabled} onClick={() => rollback(d.id)}>Rollback</button>)}
+        </li>)}
+      </ol>
       <LogBox ref={ref} lines={mine} />
     </div>
   );
@@ -406,7 +441,7 @@ function Variables({ custom, locked, demo, base, svc, env }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const vars = svc.vars || {};
-  const injected = { PORT: "8080", SPUR_ENVIRONMENT: env.name, DATABASE_URL: Object.values(env.services).some((s) => s.type === "postgres") ? `postgresql://${demo && custom ? "spur_app" : "postgres"}:••••@127.0.0.1:5432/postgres` : undefined };
+  const injected = { PORT: String(svc.port || 8080), SPUR_ENVIRONMENT: env.name, DATABASE_URL: Object.values(env.services).some((s) => s.type === "postgres") ? `postgresql://${demo && custom ? "spur_app" : "postgres"}:••••@127.0.0.1:5432/postgres` : undefined };
 
   async function save(vars) {
     setError("");

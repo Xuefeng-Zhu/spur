@@ -1,3 +1,5 @@
+import { dockerPlan } from "./dockerfile.js";
+import { validSha } from "./github.js";
 // Spur engine: a Railway-style PaaS where every service is an Archil sandbox
 // and every environment can be forked (code, processes and database) in seconds.
 import { build } from "./build.js";
@@ -76,7 +78,7 @@ function save() {
 export function publicState() {
   readState();
   return JSON.parse(JSON.stringify(state, (k, v) => {
-    if (["password", "host", "logs", "error"].includes(k)) return undefined;
+    if (["password", "host", "logs", "error", "resources", "snapshotId", "savedVars", "webhookSecret"].includes(k)) return undefined;
     if (k === "vars") return Object.fromEntries(Object.keys(v).map(key => [key, "••••"]));
     return v;
   }));
@@ -189,6 +191,7 @@ async function checkRepo(source) {
   const info = await response.json();
   if (info.private !== false || info.visibility !== "public") throw Error("Repository must be public.");
   if (!(info.size <= 200 * 1024)) throw Error("Repository exceeds the 200 MB limit.");
+  return info.default_branch;
 }
 
 // ---------- projects ----------
@@ -199,7 +202,8 @@ export async function initRepo(data, relay = false) {
   const p = data.id ?? projectId(repo, relay, id());
   if (typeof p !== "string" || p !== resourceName(p) || state.projects[p]) throw Error("Invalid or existing project name");
   const source = { repo, branch, rootDir };
-  await checkRepo(source);
+  const defaultBranch = await checkRepo(source);
+  source.branch ||= defaultBranch;
   await assertCapacity(postgres ? 2 : 1);
   const project = createProject(p, { relay, repository: source, postgres });
   if (postgres) await addPostgres(p);
@@ -340,7 +344,7 @@ function envFile(vars) {
 function resolvedVars(p, e, svc) {
   const env = getEnv(p, e);
   const db = dbFor(env);
-  const vars = { PORT: String(APP_PORT), NODE_ENV: "production", SPUR_PROJECT: p, SPUR_ENVIRONMENT: e, SPUR_SERVICE: svc.name, ...(svc.vars || {}) };
+  const vars = { PORT: String(svc.port || APP_PORT), NODE_ENV: "production", SPUR_PROJECT: p, SPUR_ENVIRONMENT: e, SPUR_SERVICE: svc.name, ...(svc.vars || {}) };
   if (db) vars.DATABASE_URL = `postgresql://${db.user || "postgres"}:${db.password}@127.0.0.1:5432/postgres`;
   return vars;
 }
@@ -356,67 +360,138 @@ echo "build ok"`;
 
 const START = `cd /app && . /app/.spur.env && if [ -f spur.json ] && node -e 'process.exit(require("./spur.json").start?0:1)'; then exec sh -c "$(node -p 'require("./spur.json").start')"; elif [ -f package.json ]; then exec npm start; elif [ -f index.html ]; then exec npx -y serve -l $PORT .; else echo "no start command"; exit 1; fi`;
 
-export async function deployApp(p, e, name, source, checked = false) {
-  // source: { dir } (local directory, like `railway up`) or { repo, branch, rootDir }
+export function historyWith(entries, deployment) {
+  return [deployment, ...entries].slice(0, 20);
+}
+
+export async function rollback(p, e, name, deployment) {
+  const svc = getEnv(p, e).services[name];
+  const prior = svc?.deploys?.find(d => d.id === deployment && d.status === "success");
+  if (!prior?.snapshotId && !(prior?.sha && svc?.source?.repo)) throw Error("No restorable app deployment");
+  return deployApp(p, e, name, undefined, false, { trigger: "rollback", sha: prior.sha, prior });
+}
+
+async function provision(p, e, svc, ctx, image) {
+  log(ctx, "Provisioning Archil sandbox from " + image);
+  const sb = await archil.createSandbox({
+    name: sandboxName(p, e, svc.name).slice(0, 54) + "-" + id(),
+    baseImage: image, vcpuCount: 2, memSizeMiB: 4096,
+    labels: { spur: "1", project: p, env: e, service: svc.name },
+  });
+  svc.resources.push(sb.id);
+  save();
+  return sb;
+}
+
+// Keep stopped build disks referenced by history. Always delete running children first.
+async function collect(svc, all = false) {
+  const keep = new Set(all ? [] : [svc.sandboxId, ...svc.deploys.map(d => d.snapshotId)]);
+  for (const sandboxId of [...svc.resources || []].reverse()) {
+    if (keep.has(sandboxId)) continue;
+    await removeSandbox({ sandboxId });
+    svc.resources.splice(svc.resources.indexOf(sandboxId), 1);
+    save();
+  }
+}
+
+async function dockerBuild(sb, ctx, svc, text) {
+  const plan = dockerPlan(text);
+  log(ctx, "Detected Dockerfile · " + plan.image + " · port " + plan.port);
+  await run(sb, ctx, "tar -czf /tmp/context.tgz -C /app .", { label: "pack Dockerfile context" });
+  const chunks = [];
+  let bytes = 0;
+  await sb.files.downloadFile("/tmp/context.tgz", chunk => {
+    bytes += chunk.byteLength;
+    if (bytes > 200 * 1024 * 1024) throw Error("Repository exceeds the 200 MB limit");
+    chunks.push(chunk);
+  });
+  await closeTransport(sb);
+  await removeSandbox({ sandboxId: sb.id });
+  svc.resources.splice(svc.resources.indexOf(sb.id), 1);
+  save();
+  const vm = await provision(ctx.project, ctx.env, svc, ctx, plan.image);
+  try {
+    await vm.files.uploadFile(Buffer.concat(chunks), "/tmp/context.tgz");
+    await run(vm, ctx, "set -e\nmkdir -p /tmp/spur-context /opt\ntar -xzf /tmp/context.tgz -C /tmp/spur-context\n" + plan.build,
+      { label: "build · Dockerfile", timeout: 240 });
+    await vm.files.uploadFile(Buffer.from(plan.start), "/opt/spur-start");
+    return { vm, port: plan.port };
+  } catch (err) {
+    await closeTransport(vm);
+    throw err;
+  }
+}
+
+export async function deployApp(p, e, name, source, checked = false, options = {}) {
   const env = getEnv(p, e);
   name = resourceName(name);
-  const deployId = id();
-  const ctx = { project: p, env: e, service: name, deployId };
+  const ctx = { project: p, env: e, service: name, deployId: id() };
   let svc = env.services[name];
-  if (svc && svc.type !== "app") throw new Error(`${name} is not an app service`);
-  if (!(source || svc?.source)) throw new Error("No app source specified");
-  const candidate = source || svc.source;
-  if (candidate.repo && !checked) await checkRepo(candidate);
-  if (!svc?.sandboxId) await assertCapacity(1);
-  if (!svc) {
-    svc = env.services[name] = { name, type: "app", createdAt: now(), vars: {}, deploys: [], logs: [] };
-  }
-  if (source) svc.source = source;
-  const deploy = { id: deployId, status: "building", startedAt: now(), source: describeSource(svc.source) };
-  svc.deploys = [deploy, ...(svc.deploys || [])].slice(0, 20);
+  if (svc && svc.type !== "app") throw Error("Expected an app service");
+  source ||= svc?.source;
+  if (!source) throw Error("No app source specified");
+  const { trigger = "manual", prior } = options;
+  const sha = prior ? prior.sha : options.sha || (name === "web" ? env.pr?.sha : undefined);
+  if (sha && !validSha(sha)) throw Error("Invalid commit");
+  if (!svc) svc = env.services[name] = { name, type: "app", createdAt: now(), vars: {}, deploys: [], logs: [] };
+  const deploy = { id: ctx.deployId, trigger, sha, status: "building", startedAt: now(), source: describeSource(source) };
+  svc.deploys = historyWith(svc.deploys || [], deploy);
   svc.status = "deploying";
+  svc.source = source;
+  svc.resources ||= [];
+  if (svc.sandboxId && !svc.resources.includes(svc.sandboxId)) svc.resources.unshift(svc.sandboxId);
   save();
   const t0 = Date.now();
   let sb;
+  const candidate = { ...svc, port: APP_PORT, docker: false, vars: prior?.savedVars || svc.vars };
   try {
-    if (svc.sandboxId) {
-      sb = await readySandbox(svc);
-      if (sb.status !== "running") {
-        if (INACTIVE.has(sb.status)) await assertCapacity(1);
-        await sb.start();
-      }
-      log(ctx, `Redeploying into sandbox ${sb.id}`);
+    await assertCapacity(1);
+    if (prior?.snapshotId) {
+      log(ctx, "Restoring app checkpoint · " + (prior.sha || prior.id).slice(0, 8));
+      sb = await sandboxOf({ sandboxId: prior.snapshotId });
+      Object.assign(deploy, { sha, message: prior.message, snapshotId: prior.snapshotId });
+      Object.assign(candidate, { port: prior.port, docker: prior.docker });
     } else {
-      log(ctx, `Provisioning Archil sandbox from ${APP_IMAGE}`);
-      sb = await archil.createSandbox({
-        name: sandboxName(p, e, name),
-        baseImage: APP_IMAGE,
-        vcpuCount: 2,
-        memSizeMiB: 4096,
-        labels: { spur: "1", project: p, env: e, service: name },
-      });
-      svc.sandboxId = sb.id;
-      save();
-      log(ctx, `Sandbox ${sb.id} running in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
-      if (dbFor(env)) await run(sb, ctx, "command -v socat >/dev/null || (apt-get update -qq && apt-get install -y -qq socat >/dev/null) && echo socat ready", { label: "install socat (private networking)" });
+      if (source.repo && !checked) await checkRepo(source);
+      sb = await provision(p, e, svc, ctx, APP_IMAGE);
+      await uploadSource(sb, ctx, source, sha, deploy);
+      const file = source.repo && await sb.exec("if [ -f /app/Dockerfile ]; then head -c 65537 /app/Dockerfile; else exit 1; fi");
+      if (file && file.exitCode === 0) {
+        if (file.stdout.length > 65536) throw Error("Dockerfile too large");
+        const { vm, port } = await dockerBuild(sb, ctx, svc, file.stdout);
+        sb = vm;
+        Object.assign(candidate, { port, docker: true });
+      } else await buildApp(sb, ctx, source);
+      if (dbFor(env)) await run(sb, ctx, "command -v socat >/dev/null || (if command -v apk >/dev/null; then apk add --no-cache socat; else apt-get update -qq && apt-get install -y -qq socat >/dev/null; fi)", { label: "install private networking" });
+      log(ctx, "Checkpointing app disk before database wiring");
+      await sb.stop();
+      deploy.snapshotId = sb.id;
     }
-    await uploadSource(sb, ctx, svc.source);
-    await buildApp(sb, ctx, svc.source);
-    await wire(sb, ctx, p, e, svc);
-    const url = await healthcheck(sb, ctx);
-    Object.assign(deploy, { status: "success", finishedAt: now(), seconds: +((Date.now() - t0) / 1000).toFixed(1) });
-    Object.assign(svc, { status: "running", url, deployedAt: now() });
-    log(ctx, `Deployed in ${deploy.seconds}s → https://${url}`);
+    sb = await sb.fork({ name: sandboxName(p, e, name).slice(0, 54) + "-" + id() });
+    svc.resources.push(sb.id);
+    save();
+    await wire(sb, ctx, p, e, candidate);
+    const url = await healthcheck(sb, ctx, candidate.port);
+    Object.assign(deploy, { status: "success", finishedAt: now(), seconds: +((Date.now() - t0) / 1000).toFixed(1),
+      checkpoint: true, savedVars: candidate.vars, docker: candidate.docker, port: candidate.port });
+    Object.assign(svc, { status: "running", url, deployedAt: now(), sandboxId: sb.id, sandboxStatus: "running",
+      vars: candidate.vars, docker: candidate.docker, port: candidate.port });
+    if (getProject(p).linked && e === "production" && name === "web" && trigger !== "rollback")
+      getProject(p).observed = deploy.sha;
+    if (env.status === "failed" && Object.values(env.services).every(s => s.status === "running")) env.status = "ready";
+    log(ctx, "Deployed in " + deploy.seconds + "s → https://" + url);
     save();
     return svc;
   } catch (err) {
+    delete deploy.snapshotId;
     Object.assign(deploy, { status: "failed", finishedAt: now(), error: err.message });
-    svc.status = "failed";
-    log(ctx, `ERROR ${err.message}`);
+    svc.status = svc.url ? "running" : "failed";
+    log(ctx, "ERROR " + err.message);
     save();
     throw err;
   } finally {
     await closeTransport(sb);
+    await collect(svc).catch(() => log(ctx, "WARN Cleanup deferred until next deployment or deletion"));
   }
 }
 
@@ -426,7 +501,7 @@ function describeSource(src = {}) {
   return "unknown";
 }
 
-async function uploadSource(sb, ctx, src) {
+async function uploadSource(sb, ctx, src, sha, deploy) {
   if (src.dir) {
     const tgz = packDir(src.dir);
     log(ctx, `Uploading ${path.basename(src.dir)} (${(tgz.length / 1024).toFixed(0)} KB)`);
@@ -435,22 +510,31 @@ async function uploadSource(sb, ctx, src) {
   } else if (src.repo) {
     const error = repoError(src);
     if (error) throw Error(error);
-    await run(sb, ctx, `set -e
+    const checkout = await run(sb, ctx, `set -e
 rm -rf /tmp/repo
 set --
 if [ -n "$BRANCH" ]; then set -- --branch "$BRANCH"; fi
 export GIT_TERMINAL_PROMPT=0
-timeout -k 1 60 git -c http.followRedirects=false clone --depth 1 "$@" -- "$REPO" /tmp/repo || {
-  echo "ERROR GitHub clone failed or exceeded 60 seconds. Check repository and branch."; exit 1;
-}
+if [ -n "$SHA" ]; then
+  git init -q /tmp/repo
+  timeout -k 1 60 git -C /tmp/repo -c http.followRedirects=false fetch --depth=1 "$REPO" "$SHA"
+  git -C /tmp/repo checkout --detach "$SHA"
+else
+  timeout -k 1 60 git -c http.followRedirects=false clone --depth 1 "$@" -- "$REPO" /tmp/repo || {
+    echo "ERROR GitHub clone failed or exceeded 60 seconds. Check repository and branch."; exit 1;
+  }
+fi
 [ "$(du -sk --exclude=.git /tmp/repo | cut -f1)" -le 204800 ] || { echo "ERROR Repository exceeds 200 MB"; exit 1; }
 sub=$(realpath -e -- "/tmp/repo/$SUBDIR") || { echo "ERROR Root directory does not exist"; exit 1; }
 case "$sub/" in /tmp/repo/*) ;; *) echo "ERROR Root directory outside repository"; exit 1 ;; esac
 test -d "$sub" || { echo "ERROR Expected a directory"; exit 1; }
-echo "Checked out $(git -C /tmp/repo rev-parse --short HEAD)"
+git -C /tmp/repo log -1 --format="Checked out %H %s" | cut -c1-240
 rm -rf /app /tmp/repo/.git
 mkdir /app && cp -a "$sub/." /app/`,
-      { label: "git clone --depth 1", timeout: 70, env: { BRANCH: src.branch || "", REPO: src.repo, SUBDIR: src.rootDir || "." } });
+      { label: sha ? "git fetch " + sha.slice(0, 8) : "git clone --depth 1", timeout: 70, env: { SHA: sha || "", BRANCH: src.branch || "", REPO: src.repo, SUBDIR: src.rootDir || "." } });
+    const match = checkout.stdout.match(/^Checked out ([a-f0-9]{40}) ?(.*)$/m);
+    if (!match || sha && match[1] !== sha) throw Error("GitHub checkout SHA mismatch");
+    Object.assign(deploy, { sha: match[1], message: match[2].slice(0, 160) });
   } else throw new Error("no source");
 }
 
@@ -463,19 +547,19 @@ async function wire(sb, ctx, p, e, svc) {
   const env = getEnv(p, e);
   const db = dbFor(env);
   const vars = resolvedVars(p, e, svc);
-  const start = svc.source?.repo ? "cd /app && . /opt/spur-env && exec bash /opt/spur-start" : START;
+  const start = svc.docker ? "exec sh /opt/spur-start" : svc.source?.repo ? "cd /app && . /opt/spur-env && exec bash /opt/spur-start" : START;
   await sb.files.uploadFile(Buffer.from(envFile(vars)), svc.source?.repo ? "/opt/spur-env" : "/app/.spur.env");
   let cmd = "set -e\n";
   if (db) cmd += tunnelCmd(db.host) + "\n";
   cmd += `archil services delete web >/dev/null 2>&1 || true
-archil services create web --tcp-port ${APP_PORT} -- bash -c '${start.replace(/'/g, `'\\''`)}' >/dev/null
+archil services create web --tcp-port ${svc.port || APP_PORT} -- ${svc.docker ? "sh" : "bash"} -c '${start.replace(/'/g, `'\\''`)}' >/dev/null
 echo "service web started"`;
   await run(sb, ctx, cmd, { label: db ? `start web + private tunnel to ${db.name}` : "start web" });
 }
 
-async function healthcheck(sb, ctx) {
+async function healthcheck(sb, ctx, port = APP_PORT) {
   if (getEnv(ctx.project, ctx.env).services[ctx.service].source?.repo) {
-    const host = await sb.exposePort(APP_PORT);
+    const host = await sb.exposePort(port);
     log(ctx, "$ healthcheck · public HTTPS");
     const until = Date.now() + 180000;
     let last;
@@ -518,7 +602,7 @@ export async function setVars(p, e, name, vars) {
     try {
       const ctx = { project: p, env: e, service: name, deployId: id() };
       await wire(sb, ctx, p, e, svc);
-      if (getEnv(p, e).relay || svc.source?.repo) await healthcheck(sb, ctx);
+      if (getEnv(p, e).relay || svc.source?.repo) await healthcheck(sb, ctx, svc.port);
     } catch (err) {
       svc.status = "failed";
       log({ project: p, env: e, service: name }, "ERROR " + err.message);
@@ -558,31 +642,45 @@ export async function forkEnv(p, from, to, opts = {}) {
   }
   await assertCapacity(services.length);
   const t0 = Date.now();
-  const env = (proj.envs[e] = { name: e, relay: opts.relay || undefined, forkedFrom: from, createdAt: now(), status: "forking", services: {} });
+  const env = (proj.envs[e] = { name: e, pr: opts.pr, relay: opts.relay || undefined, forkedFrom: from, createdAt: now(), status: "forking", services: {} });
   save();
   const ctxFor = (s) => ({ project: p, env: e, service: s, deployId: id() });
   const children = [];
 
-  // 1. fork every sandbox in parallel: root disk (copy-on-write) + memory
+  // 1. Fork persistent services and prepare clean web builds.
   const results = await Promise.allSettled(
     services.map(async (s) => {
       const copy = JSON.parse(JSON.stringify(s));
       delete copy.sandboxId;
+      delete copy.resources;
       delete copy.sandboxStatus;
       delete copy.host;
       delete copy.url;
       copy.logs = [];
       copy.deploys = (s.deploys || []).slice(0, 1).map((d) => ({ ...d, note: `inherited from ${from}` }));
+      // Inherited records belong to the parent. Never collect or restore its resources here.
+      for (const d of copy.deploys) {
+        delete d.snapshotId;
+        delete d.checkpoint;
+        delete d.savedVars;
+      }
       copy.status = "forking";
       env.services[s.name] = copy;
       const ts = Date.now();
       // A production web clone would inherit the dashboard, its secrets and
       // a running tunnel to the parent. Public forks start with clean compute.
       const clean = (opts.relay || s.source?.repo) && s.type === "app";
-      const sb = clean ? await archil.createSandbox({
-        name: sandboxName(p, e, s.name), baseImage: APP_IMAGE, vcpuCount: 2, memSizeMiB: 4096,
-        labels: { spur: "1", project: p, env: e, service: s.name },
-      }) : await (await sandboxOf(s)).fork({
+      if (clean) {
+        if (!s.source?.repo) {
+          if (!opts.dir) throw Error("A clean app source is required");
+          copy.source = { dir: opts.dir };
+          copy.vars = src.relay && s.vars?.BANNER ? { BANNER: s.vars.BANNER } : {};
+        }
+        copy.deploys = [];
+        delete copy.deployedAt;
+        return { copy };
+      }
+      const sb = await (await sandboxOf(s)).fork({
         name: sandboxName(p, e, s.name),
         labels: { spur: "1", project: p, env: e, service: s.name, forkedFrom: from },
         wait: false,
@@ -596,14 +694,6 @@ export async function forkEnv(p, from, to, opts = {}) {
       }
       if (sb.status !== "running") throw new Error(`${s.name} fork is ${sb.status}`);
       copy.forkSeconds = +((Date.now() - ts) / 1000).toFixed(1);
-      if (clean) {
-        if (!s.source?.repo) copy.vars = src.relay && s.vars?.BANNER ? { BANNER: s.vars.BANNER } : {};
-        delete copy.forkSeconds;
-        delete copy.deployedAt;
-        copy.deploys = [];
-        if (dbFor(src)) await run(sb, ctxFor(s.name), "apt-get update -qq && apt-get install -y -qq socat >/dev/null", { label: "install private networking" });
-        return { copy, sb };
-      }
       if ((opts.relay || proj.repository) && s.type === "postgres") {
         copy.password = randomBytes(24).toString("hex");
         await run(sb, ctxFor(s.name), `gosu postgres psql -X -v ON_ERROR_STOP=1 -c "$Q"`, {
@@ -660,22 +750,14 @@ async function finishFork(p, from, e, opts, env, forked, ctxFor, t0) {
       .filter((f) => f.copy.type === "app")
       .map(async ({ copy, sb }) => {
         const ctx = ctxFor(copy.name);
-        let deploy;
         if (copy.source?.repo || opts.dir) {
-          if (opts.dir) copy.source = { dir: opts.dir };
-          else if (opts.branch) copy.source = { ...copy.source, branch: opts.branch };
-          deploy = { id: ctx.deployId, status: "building", startedAt: now(), source: describeSource(copy.source) };
-          copy.deploys = [deploy, ...copy.deploys];
-          await uploadSource(sb, ctx, copy.source);
-          await buildApp(sb, ctx, copy.source);
+          if (opts.branch) copy.source = { ...copy.source, branch: opts.branch };
+          await deployApp(p, e, copy.name, copy.source, true, { trigger: opts.pr ? "PR" : "manual" });
+          return;
         }
         await wire(sb, ctx, p, e, copy);
         copy.url = await healthcheck(sb, ctx);
         copy.status = "running";
-        if (deploy) {
-          copy.deployedAt = now();
-          Object.assign(deploy, { status: "success", finishedAt: copy.deployedAt });
-        }
         log(ctx, `Live at https://${copy.url}`);
       })
   );
@@ -688,6 +770,10 @@ async function finishFork(p, from, e, opts, env, forked, ctxFor, t0) {
 }
 
 async function removeSandbox(svc) {
+  if (svc.resources?.length) {
+    await collect(svc, true);
+    delete svc.sandboxId;
+  }
   if (!svc.sandboxId) return;
   try {
     const sb = await sandboxOf(svc);
@@ -720,7 +806,7 @@ export async function deleteEnv(p, e) {
 export async function deleteProject(p) {
   const proj = getProject(p);
   // children (forks) first, production last
-  for (const e of Object.keys(proj.envs).filter((x) => x !== "production")) await deleteEnv(p, e);
+  for (const e of Object.keys(proj.envs).filter((x) => x !== "production").reverse()) await deleteEnv(p, e);
   const env = proj.envs.production;
   for (const s of Object.values(env.services)) {
     await removeSandbox(s);
@@ -740,4 +826,52 @@ export async function refreshStatus() {
       for (const s of Object.values(env.services)) if (s.sandboxId) s.sandboxStatus = byId[s.sandboxId]?.status || "missing";
   bus.emit("state", publicState());
   return publicState();
+}
+
+// Operator-only secrets never enter publicState or sandbox environment variables.
+export function webhookKeys(relay) {
+  readState();
+  return Object.fromEntries(Object.values(state.projects)
+    .filter(p => p.linked && !!p.relay === relay && p.webhookSecret)
+    .map(p => [p.id, p.webhookSecret]));
+}
+
+export async function setLink(id, enabled, webhook = false) {
+  const p = getProject(id);
+  if (!p.repository || typeof enabled !== "boolean") throw Error("Expected a repository project");
+  if (enabled && !p.repository.branch) p.repository.branch = await checkRepo(p.repository);
+  if (enabled && !p.linked) p.observed = p.envs.production.services.web?.deploys?.find(d => d.status === "success")?.sha;
+  p.linked = enabled;
+  if (!enabled) delete p.webhookSecret;
+  else if (webhook) p.webhookSecret ||= randomBytes(32).toString("hex");
+  save();
+}
+
+export async function applyEvent(id, event, signed = false) {
+  const p = getProject(id);
+  if (!p.repository || !p.linked || signed && !p.webhookSecret) throw Error("Project is not linked");
+  const { number, sha, trigger, closed } = event;
+  if (trigger === "push" && validSha(sha)) {
+    if (p.observed === sha) return;
+    await deployApp(id, "production", "web", p.repository, false, { sha, trigger });
+    return;
+  }
+  if (trigger !== "PR" || !Number.isSafeInteger(number) || number < 1) throw Error("Invalid PR");
+  const name = "pr-" + number;
+  const env = p.envs[name];
+  if (env && env.pr?.number !== number) throw Error("Environment name already in use");
+  if (closed) {
+    if (env) await deleteEnv(id, name);
+    return;
+  }
+  if (!validSha(sha)) throw Error("Invalid PR commit");
+  const pr = { number, sha, updatedAt: now(), title: String(event.title || "").slice(0, 160), url: p.repository.repo + "/pull/" + number };
+  if (!env) return forkEnv(id, "production", name, { relay: p.relay, pr });
+  if (env.pr.sha === sha) {
+    if (env.pr.title !== pr.title) { env.pr.title = pr.title; save(); }
+    return;
+  }
+  env.pr = pr;
+  save();
+  await deployApp(id, name, "web", undefined, false, { sha, trigger });
 }

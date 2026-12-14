@@ -21,8 +21,8 @@ export function Timeline({ fork, source, elapsed, selectEnv, logs = [] }) {
     const match = entry.line.match(/^Forked .* in ([\d.]+)s /);
     if (match) durations.set(entry.service, Number(match[1]));
   }
-  const rows = services.map(s => {
-    // Public previews provision clean web compute alongside the database fork.
+  const rebuild = fork.relay || services.some(s => s.source?.repo);
+  const rows = services.filter(s => !(s.type === "app" && rebuild && !s.forkSeconds)).map(s => {
     const clean = fork.relay && s.type === "app";
     return {
       label: clean ? "Set up web" : `Fork ${s.name}`,
@@ -34,7 +34,7 @@ export function Timeline({ fork, source, elapsed, selectEnv, logs = [] }) {
   });
   if (hasApp)
     rows.push({
-      label: fork.relay ? "Deploy & health check" : hasDb ? "Rewire & health check" : "Start & health check",
+      label: rebuild ? "Deploy & health check" : hasDb ? "Rewire & health check" : "Start & health check",
       state: has("$ healthcheck") ? "Checking" : has("$ start web") ? "Starting" :
         has("$ build") ? "Building" : upload ? "Uploading" : "Queued",
       Icon: Activity,
