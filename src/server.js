@@ -1,10 +1,21 @@
 import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import * as S from "./engine.js";
+const demo = process.env.SPUR_DEMO === "1";
+const S = demo ? await import("./demo.js") : await import("./engine.js");
 
 const app = express();
-app.use(express.json({ limit: "1mb" }));
+if (demo) {
+  app.disable("x-powered-by");
+  app.use((req, res, next) => {
+    if (["GET", "HEAD"].includes(req.method) ||
+        (req.method === "POST" && (req.path === "/api/refresh" ||
+          /^\/api\/projects\/guestbook\/envs\/(production|pr-1)\/services\/postgres\/sql$/.test(req.path)))) return next();
+    res.status(403).json({ error: "Read-only demo - run `spur fork` locally" });
+  });
+}
+app.use(express.json({ limit: demo ? "8kb" : "1mb" }));
+if (demo) app.use((err, req, res, next) => res.status(400).json({ error: "Invalid request" }));
 const root = path.dirname(fileURLToPath(import.meta.url));
 
 // Job progress is streamed over SSE while the request waits for the outcome.
@@ -33,14 +44,15 @@ app.get("/api/projects/:p/envs/:e/services/:s/runtime-logs", async (req, res) =>
   try {
     res.type("text").send(await S.serviceLogs(req.params.p, req.params.e, req.params.s, 150));
   } catch (e) {
-    res.status(500).send(e.message);
+    res.status(500).send(demo ? "Logs unavailable" : e.message);
   }
 });
 app.post("/api/projects/:p/envs/:e/services/:s/sql", async (req, res) => {
   try {
-    res.json(await S.sql(req.params.p, req.params.e, req.params.s, req.body.query));
+    const result = await S.sql(req.params.p, req.params.e, req.params.s, req.body.query);
+    res.status(demo && !result.ok ? 403 : 200).json(result);
   } catch (e) {
-    res.status(500).json({ ok: false, output: e.message });
+    res.status(500).json({ ok: false, output: demo ? "Query failed or timed out" : e.message });
   }
 });
 app.post("/api/projects/:p/envs/:e/fork", (req, res) =>
@@ -82,6 +94,7 @@ app.get("/api/events", (req, res) => {
 });
 
 app.use(express.static(path.join(root, "../web/dist")));
+if (demo) app.use("/api", (req, res) => res.sendStatus(404));
 app.get("*", (req, res) => res.sendFile(path.join(root, "../web/dist/index.html")));
 
 const port = process.env.PORT || 4400;

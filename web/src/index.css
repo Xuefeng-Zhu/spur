@@ -116,3 +116,12 @@ button:disabled { cursor: default; opacity: .6; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; }
 }
+
+.demo-badge { color: var(--accent); background: #252e49; padding: 4px 9px; border-radius: 6px; font-size: 13px; font-weight: 600; }
+.demo-bar + .workspace-body .canvas-toolbar strong { font-size: 16px; }
+button:disabled[title] { cursor: help; }
+@media (max-width: 560px) {
+  .demo-bar { gap: 8px; flex-wrap: wrap; height: auto; padding-block: 10px; }
+  .demo-badge { font-size: 11px; padding: 4px; }
+  .demo-bar + .workspace-body .sidebar h2 { display: none; }
+}

@@ -93,7 +93,7 @@ function getEnv(p, e) {
 function sandboxName(p, e, s) {
   return `spur-${p}-${e}-${s}`.slice(0, 63);
 }
-async function sandboxOf(svc) {
+export async function sandboxOf(svc) {
   if (!svc?.sandboxId) throw new Error("Service has no sandbox");
   return archil.getSandbox(svc.sandboxId);
 }
@@ -104,7 +104,7 @@ async function readySandbox(svc) {
   return sb;
 }
 
-async function closeTransport(sb) {
+export async function closeTransport(sb) {
   if (sb) await sb.processes?.disconnect().catch(() => {});
 }
 

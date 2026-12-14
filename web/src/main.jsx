@@ -40,8 +40,11 @@ function Dot({ status }) {
 const time = (seconds) => `${Number(seconds).toFixed(1)}s`;
 const serviceStatus = (svc) => svc.status === "running" ? svc.sandboxStatus || svc.status : svc.status;
 
+const readOnly = { disabled: true, title: "Read-only demo - run `spur fork` locally" };
+
 function App() {
   const { state, logs } = useSpur();
+  const demo = state?.demo;
   const projects = Object.values(state?.projects || {});
   const [pid, setPid] = useState(null);
   const project = state?.projects?.[pid] || projects[0];
@@ -72,7 +75,7 @@ function App() {
 
   return (
     <div className="workspace">
-      <header className="topbar">
+      <header className={demo ? "topbar demo-bar" : "topbar"}>
         <div className="wordmark"><span className="brand-mark"><Route size={17} /></span> Spur</div>
         {project && <label className="project-picker">
           <Layers3 size={15} />
@@ -80,6 +83,7 @@ function App() {
             {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
         </label>}
+        {demo && <span className="demo-badge">Live demo (read-only)</span>}
         <button className="btn-ghost ml-auto" onClick={refresh} disabled={refreshing} aria-label="Refresh sandbox status">
           <RefreshCw size={15} className={refreshing ? "animate-spin" : ""} />
         </button>
@@ -92,6 +96,7 @@ function App() {
             <button key={item.name} className="environment-link" aria-current={env.name === item.name ? "page" : undefined} onClick={() => selectEnv(item.name)}>
               {item.name === "production" ? <Zap size={15} /> : <GitBranch size={15} />}
               <span>{item.name}</span>
+              {demo && <span className="ml-auto flex" title={`HTTPS health · ${item.status}`} aria-label={item.status}><Dot status={item.status} /></span>}
               {item.status === "forking" && <Loader2 size={13} className="animate-spin" />}
             </button>
           ))}
@@ -117,8 +122,8 @@ function App() {
                 {env.forkedFrom && <p><GitBranch size={14} /> Forked from <button className="text-link" onClick={() => selectEnv(env.forkedFrom)}>{env.forkedFrom}</button></p>}
               </div>
               <div className="canvas-actions">
-                <button className="btn-ghost add-service" onClick={() => setModal("new")}><Plus size={16} /> Add service</button>
-                <button className="btn-fork" onClick={() => setModal("fork")} disabled={env.status === "forking" || !Object.keys(env.services).length}>
+                <button className="btn-ghost add-service" {...(demo && readOnly)} onClick={() => setModal("new")}><Plus size={16} /> Add service</button>
+                <button className="btn-fork" onClick={() => setModal("fork")} disabled={env.status === "forking" || !Object.keys(env.services).length} {...(demo && readOnly)}>
                   <GitFork size={17} /> Fork environment
                 </button>
               </div>
@@ -127,15 +132,16 @@ function App() {
             <div className="canvas-frame">
               <div className="canvas-toolbar">
                 <span><Network size={15} /> Services <small>{Object.keys(env.services).length}</small></span>
-                {env.readySeconds != null && <strong><GitFork size={14} /> Live in {time(env.readySeconds)}</strong>}
+                {demo && <strong title="Recorded time from fork request to healthy preview"><GitFork size={16} /> pr-1 live in {time(project.envs["pr-1"].readySeconds)}</strong>}
+                {!demo && env.readySeconds != null && <strong><GitFork size={14} /> Live in {time(env.readySeconds)}</strong>}
                 {env.status === "forking" && <strong role="status"><Loader2 size={14} className="animate-spin" /> Forking</strong>}
-                {env.status === "failed" && <strong className="text-rose-300">Fork failed</strong>}
+                {env.status === "failed" && <strong className="text-rose-300">{demo ? "Health check failed" : "Fork failed"}</strong>}
               </div>
               <Canvas services={Object.values(env.services)} selected={selected} onSelect={setSelected} />
               {env.error && <p className="workspace-error" role="alert">{env.error}</p>}
             </div>
             {env.forkedFrom && env.status !== "forking" && <div className="environment-footer">
-              <button className="btn-ghost" onClick={async () => {
+              <button className="btn-ghost" {...(demo && readOnly)} onClick={async () => {
                 if (!confirm(`Delete ${env.name} and its services?`)) return;
                 try {
                   await api("DELETE", `/api/projects/${project.id}/envs/${env.name}`);
@@ -146,7 +152,7 @@ function App() {
           </>}
         </main>
       </div>
-      {selected && env?.services[selected] && <Panel key={`${project.id}/${env.name}/${selected}`} project={project} env={env} svc={env.services[selected]} logs={logs} onClose={() => setSelected(null)} />}
+      {selected && env?.services[selected] && <Panel demo={demo} key={`${project.id}/${env.name}/${selected}`} project={project} env={env} svc={env.services[selected]} logs={logs} onClose={() => setSelected(null)} />}
       {modal === "new" && <NewModal project={project} env={env} onClose={() => setModal(null)} />}
       {modal === "fork" && <ForkModal project={project} env={env} onClose={() => setModal(null)} onForked={(name) => { selectEnv(name); setModal(null); }} />}
     </div>
@@ -192,7 +198,7 @@ function Card({ svc, active, onClick }) {
   );
 }
 
-function Panel({ project, env, svc, logs, onClose }) {
+function Panel({ demo, project, env, svc, logs, onClose }) {
   const [tab, setTab] = useState(svc.type === "postgres" ? "data" : "deployments");
   const [error, setError] = useState("");
   const [deploying, setDeploying] = useState(false);
@@ -213,7 +219,7 @@ function Panel({ project, env, svc, logs, onClose }) {
             </a>
           )}
           {svc.type === "app" && (
-            <button className="btn-ghost text-xs" disabled={deploying} onClick={async () => {
+            <button className="btn-ghost text-xs" disabled={deploying} {...(demo && readOnly)} onClick={async () => {
               setDeploying(true);
               setError("");
               try { await api("POST", `${base}/redeploy`); } catch (err) { setError(err.message); } finally { setDeploying(false); }
@@ -237,9 +243,9 @@ function Panel({ project, env, svc, logs, onClose }) {
       <div className="flex-1 overflow-auto p-5">
         {error && <p className="field-error" role="alert">{error}</p>}
         {tab === "deployments" && <Deployments project={project.id} svc={svc} env={env} logs={logs} />}
-        {tab === "variables" && <Variables base={base} svc={svc} env={env} />}
+        {tab === "variables" && <Variables demo={demo} base={base} svc={svc} env={env} />}
         {tab === "logs" && <RuntimeLogs base={base} />}
-        {tab === "data" && <Data base={base} key={env.name} />}
+        {tab === "data" && <Data demo={demo} base={base} key={env.name} />}
         {tab === "settings" && <SettingsTab svc={svc} />}
       </div>
     </aside>
@@ -282,7 +288,7 @@ const LogBox = React.forwardRef(({ lines, empty = "No build logs yet." }, ref) =
   </div>
 ));
 
-function Variables({ base, svc, env }) {
+function Variables({ demo, base, svc, env }) {
   const [keyName, setKeyName] = useState("");
   const [value, setValue] = useState("");
   const [error, setError] = useState("");
@@ -312,13 +318,13 @@ function Variables({ base, svc, env }) {
           <button aria-label={`Remove ${key}`} disabled={busy} onClick={() => save({ [key]: null })} className="btn-ghost"><Trash2 size={13} /></button>
         </div>
       ))}
-      <form className="variable-row" onSubmit={async (e) => {
+      <form className="variable-row" title={demo ? readOnly.title : undefined} onSubmit={async (e) => {
         e.preventDefault();
         if (await save({ [keyName]: value })) { setKeyName(""); setValue(""); }
       }}>
-        <input aria-label="Variable name" className="input font-mono" placeholder="KEY" required pattern="[A-Za-z_][A-Za-z0-9_]*" value={keyName} onChange={(e) => setKeyName(e.target.value.toUpperCase())} />
-        <input aria-label="Variable value" className="input font-mono" placeholder="Value" required value={value} onChange={(e) => setValue(e.target.value)} />
-        <button className="btn-primary" disabled={busy}>Save</button>
+        <input disabled={demo} aria-label="Variable name" className="input font-mono" placeholder="KEY" required pattern="[A-Za-z_][A-Za-z0-9_]*" value={keyName} onChange={(e) => setKeyName(e.target.value.toUpperCase())} />
+        <input disabled={demo} aria-label="Variable value" className="input font-mono" placeholder="Value" required value={value} onChange={(e) => setValue(e.target.value)} />
+        <button className="btn-primary" disabled={busy} {...(demo && readOnly)}>Save</button>
       </form>
       {error && <p className="field-error" role="alert">{error}</p>}
       <h3 className="pt-4 text-sm font-medium">Injected by Spur</h3>
@@ -358,8 +364,8 @@ function RuntimeLogs({ base }) {
   </>;
 }
 
-function Data({ base }) {
-  const [query, setQuery] = useState("SELECT current_database(), now();");
+function Data({ demo, base }) {
+  const [query, setQuery] = useState(demo ? "SELECT * FROM notes ORDER BY id DESC;" : "SELECT current_database(), now();");
   const [out, setOut] = useState(null);
   const [busy, setBusy] = useState(false);
   async function runQuery() {
@@ -376,6 +382,7 @@ function Data({ base }) {
   return (
     <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); runQuery(); }}>
       <label htmlFor="sql-query" className="text-sm font-medium">SQL query</label>
+      {demo && <p className="text-xs text-zinc-400">One SELECT on notes · 200 rows · 3s timeout</p>}
       <textarea id="sql-query" className="input w-full h-28 font-mono text-xs" value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => {
         if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); runQuery(); }
       }} />
@@ -388,7 +395,7 @@ function Data({ base }) {
 function SettingsTab({ svc }) {
   return (
     <div className="space-y-2 font-mono text-xs text-zinc-400 break-all">
-      <div><span className="text-zinc-500 w-32 inline-block">archil sandbox</span>{svc.sandboxId || "Pending"}</div>
+      <div><span className="text-zinc-500 w-32 inline-block">archil sandbox</span>{svc.sandboxId || (svc.runtimeLogs != null ? "Hidden" : "Pending")}</div>
       <div><span className="text-zinc-500 w-32 inline-block">sandbox state</span>{serviceStatus(svc)}</div>
       {svc.source && <div><span className="text-zinc-500 w-32 inline-block">source</span>{svc.source.repo ? `${svc.source.repo} @ ${svc.source.branch || "main"} ${svc.source.rootDir || ""}` : svc.source.dir}</div>}
       {svc.host && <div><span className="text-zinc-500 w-32 inline-block">tcp endpoint</span>{svc.host}:443</div>}

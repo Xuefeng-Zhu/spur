@@ -1,0 +1,9 @@
+{
+  "name": "spur-demo",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "express": "4.22.3",
+    "pg": "8.23.1"
+  }
+}

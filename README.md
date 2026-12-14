@@ -2,6 +2,12 @@
 
 Spur is a Railway-style PaaS built on Archil. Deploy a web app and PostgreSQL from the CLI, manage both from a service canvas, and fork the whole environment into a writable preview with real data.
 
+## Live demo
+
+[Open the read-only Spur dashboard](https://4400-agrhlpa45f275dcilyh2k6fsuq.prod-aws-us-east-1-green.archil.app) and switch between `production` and `pr-1`. The preview was live in 9.4s when recorded. Green dots reflect HTTPS checks of each guestbook homepage. Open **postgres → Data** to query live notes with a single SELECT (200 rows, 3s timeout).
+
+To refresh the recorded service details and logs from the configured checkout, run `source devenv.sh && node scripts/snapshot-demo.mjs && npm --prefix web run build && node scripts/host-demo.mjs`. See [STATUS.md](STATUS.md) for verification.
+
 ## Why Archil
 
 Each service runs in its own persistent sandbox. A sandbox fork snapshots the running machine's memory and branches its root disk copy-on-write. PostgreSQL already stores its data and WAL on that disk, so a preview starts with the source data without a dump and restore. Spur forks the app and database in parallel, then reconnects the preview app to its own database. [Archil sandbox forks](https://docs.archil.com/compute/sandboxes/introduction#forking-a-sandbox)
