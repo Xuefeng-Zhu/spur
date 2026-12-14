@@ -4,7 +4,7 @@ import * as archil from "disk";
 import { EventEmitter } from "node:events";
 import { randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 
 const DATA_DIR = process.env.SPUR_DATA_DIR || path.resolve(".spur");
@@ -12,19 +12,66 @@ const STATE_FILE = path.join(DATA_DIR, "state.json");
 const APP_PORT = 8080;
 const APP_IMAGE = process.env.SPUR_APP_IMAGE || "node:24-bookworm";
 const PG_IMAGE = "postgres:17";
+const LOCK_DIR = path.join(DATA_DIR, "write.lock");
+const INACTIVE = new Set(["stopped", "exited", "failed", "deleted"]);
 
 export const bus = new EventEmitter();
 bus.setMaxListeners(100);
 
 // ---------- state ----------
 let state = { projects: {} };
-if (existsSync(STATE_FILE)) state = JSON.parse(readFileSync(STATE_FILE, "utf8"));
+let stateStamp;
+let writing = false;
+
+function readState() {
+  if (writing) return;
+  try {
+    const file = statSync(STATE_FILE);
+    const stamp = `${file.ino}:${file.mtimeMs}`;
+    if (stamp !== stateStamp) {
+      state = JSON.parse(readFileSync(STATE_FILE, "utf8"));
+      stateStamp = stamp;
+    }
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+    state = { projects: {} };
+    stateStamp = undefined;
+  }
+}
+
+export async function withStateWrite(fn) {
+  mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  try {
+    mkdirSync(LOCK_DIR, { mode: 0o700 });
+  } catch (err) {
+    if (err.code === "EEXIST") throw new Error("Another Spur change is in progress");
+    throw err;
+  }
+  try {
+    readState();
+    writing = true;
+    return await fn();
+  } finally {
+    writing = false;
+    rmSync(LOCK_DIR, { recursive: true });
+  }
+}
+
 function save() {
-  mkdirSync(DATA_DIR, { recursive: true });
-  writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
+  mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  const tmp = `${STATE_FILE}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+    renameSync(tmp, STATE_FILE);
+    const file = statSync(STATE_FILE);
+    stateStamp = `${file.ino}:${file.mtimeMs}`;
+  } finally {
+    rmSync(tmp, { force: true });
+  }
   bus.emit("state", publicState());
 }
 export function publicState() {
+  readState();
   // never ship passwords to the browser
   return JSON.parse(JSON.stringify(state, (k, v) => (k === "password" ? undefined : v)));
 }
@@ -33,20 +80,39 @@ const id = () => randomBytes(4).toString("hex");
 const now = () => new Date().toISOString();
 
 function getProject(p) {
+  readState();
   const proj = state.projects[p];
-  if (!proj) throw new Error(`no project ${p}`);
+  if (!Object.hasOwn(state.projects, p)) throw new Error(`no project ${p}`);
   return proj;
 }
 function getEnv(p, e) {
-  const env = getProject(p).envs[e];
-  if (!env) throw new Error(`no environment ${e}`);
-  return env;
+  const { envs } = getProject(p);
+  if (!Object.hasOwn(envs, e)) throw new Error(`no environment ${e}`);
+  return envs[e];
 }
 function sandboxName(p, e, s) {
   return `spur-${p}-${e}-${s}`.slice(0, 63);
 }
 async function sandboxOf(svc) {
+  if (!svc?.sandboxId) throw new Error("Service has no sandbox");
   return archil.getSandbox(svc.sandboxId);
+}
+
+export async function assertCapacity(needed) {
+  if (needed === 0) return;
+  const limit = Number(process.env.SPUR_SANDBOX_LIMIT || 5);
+  if (!Number.isInteger(limit) || limit < 1) throw new Error("SPUR_SANDBOX_LIMIT must be a positive integer");
+  const active = (await archil.listSandboxes()).filter((sb) => !INACTIVE.has(sb.status)).length;
+  if (active + needed > limit) {
+    throw new Error(`Sandbox capacity: ${active}/${limit} slots used, ${needed} more required`);
+  }
+}
+
+export function resourceName(name) {
+  if (typeof name !== "string") throw new Error("A name is required");
+  const key = slug(name);
+  if (!key || Object.hasOwn(Object.prototype, key)) throw new Error(`Invalid name: ${name}`);
+  return key;
 }
 
 // ---------- logs ----------
@@ -83,7 +149,8 @@ async function run(sb, ctx, cmd, opts = {}) {
 
 // ---------- projects ----------
 export function createProject(name) {
-  const p = slug(name);
+  readState();
+  const p = resourceName(name);
   if (state.projects[p]) return state.projects[p];
   state.projects[p] = { id: p, name, createdAt: now(), envs: { production: { name: "production", createdAt: now(), services: {} } } };
   save();
@@ -93,9 +160,23 @@ export function listProjects() {
   return publicState().projects;
 }
 
+export function ensureEnv(p, name) {
+  const { envs } = getProject(p);
+  const e = resourceName(name);
+  if (envs[e]) return envs[e];
+  envs[e] = { name: e, createdAt: now(), services: {} };
+  save();
+  return envs[e];
+}
+
 // ---------- postgres ----------
 export async function addPostgres(p, e = "production", name = "postgres") {
   const env = getEnv(p, e);
+  name = resourceName(name);
+  if (env.services[name]?.sandboxId || (env.services[name] && env.services[name].type !== "postgres")) {
+    throw new Error(`Service ${name} already exists`);
+  }
+  await assertCapacity(1);
   const ctx = { project: p, env: e, service: name, deployId: id() };
   const password = randomBytes(18).toString("hex");
   env.services[name] = { name, type: "postgres", status: "deploying", createdAt: now(), password, logs: [] };
@@ -138,6 +219,7 @@ echo "postgres ready"`;
   } catch (err) {
     env.services[name].status = "failed";
     log(ctx, `ERROR ${err.message}`);
+    await removeSandbox(env.services[name]).catch((cleanup) => log(ctx, `ERROR Cleanup: ${cleanup.message}`));
     save();
     throw err;
   }
@@ -145,6 +227,8 @@ echo "postgres ready"`;
 
 export async function sql(p, e, name, query) {
   const svc = getEnv(p, e).services[name];
+  if (svc?.type !== "postgres") throw new Error(`${name} is not a Postgres service`);
+  if (typeof query !== "string" || !query.trim()) throw new Error("A SQL query is required");
   const sb = await sandboxOf(svc);
   const res = await sb.exec(`gosu postgres psql -X -P pager=off -v ON_ERROR_STOP=1 -c "$Q"`, { env: { Q: query }, timeoutSeconds: 60 });
   return { ok: res.exitCode === 0, output: (res.stdout || "") + (res.stderr || "") };
@@ -153,7 +237,7 @@ export async function sql(p, e, name, query) {
 // ---------- app services ----------
 function packDir(dir) {
   // tarball of the source, like `railway up`
-  return execFileSync("tar", ["-C", dir, "--exclude=node_modules", "--exclude=.git", "--exclude=.spur", "-czf", "-", "."], {
+  return execFileSync("tar", ["-C", dir, "--exclude=node_modules", "--exclude=.git", "--exclude=.spur", "--exclude=.env", "--exclude=.env.*", "--exclude=.spur.env", "-czf", "-", "."], {
     maxBuffer: 512 * 1024 * 1024,
   });
 }
@@ -195,9 +279,13 @@ const START = `cd /app && . /app/.spur.env && if [ -f spur.json ] && node -e 'pr
 export async function deployApp(p, e, name, source) {
   // source: { dir } (local directory, like `railway up`) or { repo, branch, rootDir }
   const env = getEnv(p, e);
+  name = resourceName(name);
   const deployId = id();
   const ctx = { project: p, env: e, service: name, deployId };
   let svc = env.services[name];
+  if (svc && svc.type !== "app") throw new Error(`${name} is not an app service`);
+  if (!(source || svc?.source)) throw new Error("No app source specified");
+  if (!svc?.sandboxId) await assertCapacity(1);
   if (!svc) {
     svc = env.services[name] = { name, type: "app", createdAt: now(), vars: {}, deploys: [], logs: [] };
   }
@@ -211,7 +299,10 @@ export async function deployApp(p, e, name, source) {
     let sb;
     if (svc.sandboxId) {
       sb = await sandboxOf(svc);
-      if (sb.status !== "running") await sb.start();
+      if (sb.status !== "running") {
+        if (INACTIVE.has(sb.status)) await assertCapacity(1);
+        await sb.start();
+      }
       log(ctx, `Redeploying into sandbox ${sb.id}`);
     } else {
       log(ctx, `Provisioning Archil sandbox from ${APP_IMAGE}`);
@@ -299,6 +390,12 @@ async function healthcheck(sb, ctx) {
 
 export async function setVars(p, e, name, vars) {
   const svc = getEnv(p, e).services[name];
+  if (svc?.type !== "app") throw new Error(`${name} is not an app service`);
+  for (const [key, value] of Object.entries(vars)) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || (value !== null && typeof value !== "string")) {
+      throw new Error("Variables must have shell-safe names and string values");
+    }
+  }
   svc.vars = { ...(svc.vars || {}), ...vars };
   for (const [k, v] of Object.entries(vars)) if (v === null || v === "") delete svc.vars[k];
   save();
@@ -321,17 +418,26 @@ export async function serviceLogs(p, e, name, lines = 100) {
 export async function forkEnv(p, from, to, opts = {}) {
   const proj = getProject(p);
   const src = getEnv(p, from);
-  const e = slug(to);
+  const e = resourceName(to);
   if (proj.envs[e]) throw new Error(`environment ${e} exists`);
+  const services = Object.values(src.services);
+  if (!services.length || services.some((s) => !s.sandboxId || s.status !== "running")) {
+    throw new Error("Deploy all services before forking this environment");
+  }
+  await assertCapacity(services.length);
   const t0 = Date.now();
   const env = (proj.envs[e] = { name: e, forkedFrom: from, createdAt: now(), status: "forking", services: {} });
   save();
   const ctxFor = (s) => ({ project: p, env: e, service: s, deployId: id() });
 
   // 1. fork every sandbox in parallel: root disk (copy-on-write) + memory
-  const forked = await Promise.all(
-    Object.values(src.services).map(async (s) => {
+  const results = await Promise.allSettled(
+    services.map(async (s) => {
       const copy = JSON.parse(JSON.stringify(s));
+      delete copy.sandboxId;
+      delete copy.sandboxStatus;
+      delete copy.host;
+      delete copy.url;
       copy.logs = [];
       copy.deploys = (s.deploys || []).slice(0, 1).map((d) => ({ ...d, note: `inherited from ${from}` }));
       copy.status = "forking";
@@ -340,28 +446,51 @@ export async function forkEnv(p, from, to, opts = {}) {
       const sb = await (await sandboxOf(s)).fork({
         name: sandboxName(p, e, s.name),
         labels: { spur: "1", project: p, env: e, service: s.name, forkedFrom: from },
+        wait: false,
       });
       copy.sandboxId = sb.id;
+      save();
+      for (let i = 0; sb.status === "pending" && i < 120; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        await sb.refresh();
+      }
+      if (sb.status !== "running") throw new Error(`${s.name} fork is ${sb.status}`);
       copy.forkSeconds = +((Date.now() - ts) / 1000).toFixed(1);
       log(ctxFor(s.name), `Forked ${from}/${s.name} → sandbox ${sb.id} in ${copy.forkSeconds}s (disk + memory, copy-on-write)`);
+      if (copy.type === "app" && dbFor(src)) {
+        await run(sb, ctxFor(s.name), "archil services delete web && archil services delete db-tunnel", { label: "disconnect inherited app from source database" });
+      }
       return { copy, sb };
     })
   );
-  save();
+  try {
+    const failure = results.find((result) => result.status === "rejected");
+    if (failure) throw failure.reason;
+    return await finishFork(p, from, e, opts, env, results.map((result) => result.value), ctxFor, t0);
+  } catch (err) {
+    env.status = "failed";
+    env.error = err.message;
+    for (const s of Object.values(env.services)) s.status = "failed";
+    await Promise.allSettled(Object.values(env.services).map(removeSandbox));
+    save();
+    throw err;
+  }
+}
 
+async function finishFork(p, from, e, opts, env, forked, ctxFor, t0) {
   // 2. new public hostnames for the forked services
   for (const { copy, sb } of forked) {
+    if (copy.type !== "postgres") continue;
     await sb.refresh();
     const ports = await sb.listPorts();
     const fromEndpoints = (sb.endpoints || []).map((x) => ({ port: x.port ?? x.tcpPort, hostname: x.hostname }));
     const all = [...ports, ...fromEndpoints];
-    if (copy.type === "postgres") copy.host = all.find((x) => x.port === 5432)?.hostname || (await sb.exposePort(5432));
-    else copy.url = all.find((x) => x.port === APP_PORT)?.hostname || (await sb.exposePort(APP_PORT));
+    copy.host = all.find((x) => x.port === 5432)?.hostname || (await sb.exposePort(5432));
   }
   const dataSeconds = +((Date.now() - t0) / 1000).toFixed(1);
 
   // 3. rewire apps to their own forked database, switch branch if asked
-  await Promise.all(
+  const rewired = await Promise.allSettled(
     forked
       .filter((f) => f.copy.type === "app")
       .map(async ({ copy, sb }) => {
@@ -382,15 +511,30 @@ export async function forkEnv(p, from, to, opts = {}) {
           Object.assign(deploy, { status: "success", finishedAt: now() });
         }
         await wire(sb, ctx, p, e, copy);
-        await healthcheck(sb, ctx);
+        copy.url = await healthcheck(sb, ctx);
         copy.status = "running";
         log(ctx, `Live at https://${copy.url}`);
       })
   );
+  const failure = rewired.find((result) => result.status === "rejected");
+  if (failure) throw failure.reason;
   for (const { copy } of forked) copy.status = "running";
   Object.assign(env, { status: "ready", forkSeconds: dataSeconds, readySeconds: +((Date.now() - t0) / 1000).toFixed(1) });
   save();
   return env;
+}
+
+async function removeSandbox(svc) {
+  if (!svc.sandboxId) return;
+  try {
+    const sb = await sandboxOf(svc);
+    if (!INACTIVE.has(sb.status)) await sb.stop();
+    await sb.delete();
+  } catch (err) {
+    if (err.status !== 404) throw err;
+  }
+  delete svc.sandboxId;
+  delete svc.sandboxStatus;
 }
 
 export async function deleteEnv(p, e) {
@@ -398,18 +542,14 @@ export async function deleteEnv(p, e) {
   const env = getEnv(p, e);
   env.status = "deleting";
   save();
-  await Promise.all(
-    Object.values(env.services).map(async (s) => {
-      if (!s.sandboxId) return;
-      try {
-        const sb = await sandboxOf(s);
-        if (!["stopped", "exited", "failed"].includes(sb.status)) await sb.stop();
-        await sb.delete();
-      } catch (err) {
-        console.error("delete", s.name, err.message);
-      }
-    })
-  );
+  const results = await Promise.allSettled(Object.values(env.services).map(removeSandbox));
+  const failure = results.find((result) => result.status === "rejected");
+  if (failure) {
+    env.status = "failed";
+    env.error = failure.reason.message;
+    save();
+    throw failure.reason;
+  }
   delete getProject(p).envs[e];
   save();
 }
@@ -435,10 +575,11 @@ export async function deleteProject(p) {
 export async function refreshStatus() {
   // reconcile sandbox status (running / paused / stopped) from Archil
   const sbs = await archil.listSandboxes();
+  readState();
   const byId = Object.fromEntries(sbs.map((s) => [s.id, s]));
   for (const proj of Object.values(state.projects))
     for (const env of Object.values(proj.envs))
-      for (const s of Object.values(env.services)) if (s.sandboxId && byId[s.sandboxId]) s.sandboxStatus = byId[s.sandboxId].status;
+      for (const s of Object.values(env.services)) if (s.sandboxId) s.sandboxStatus = byId[s.sandboxId]?.status || "missing";
   bus.emit("state", publicState());
   return publicState();
 }

@@ -7,17 +7,20 @@ const app = express();
 app.use(express.json({ limit: "1mb" }));
 const root = path.dirname(fileURLToPath(import.meta.url));
 
-// fire-and-forget long jobs; progress flows over SSE
-function job(res, fn) {
-  fn().catch((e) => console.error(e.message));
-  res.json({ ok: true });
+// Job progress is streamed over SSE while the request waits for the outcome.
+async function job(res, fn, result = () => ({ ok: true })) {
+  try {
+    const value = await S.withStateWrite(fn);
+    res.json(result(value));
+  } catch (err) {
+    res.status(409).json({ error: err.message });
+  }
 }
 
 app.get("/api/state", (req, res) => res.json(S.publicState()));
-app.post("/api/projects", (req, res) => {
-  const project = S.createProject(req.body.name);
-  res.json(S.listProjects()[project.id]);
-});
+app.post("/api/projects", (req, res) =>
+  job(res, () => S.createProject(req.body.name), (project) => S.listProjects()[project.id])
+);
 app.delete("/api/projects/:p", (req, res) => job(res, () => S.deleteProject(req.params.p)));
 app.post("/api/projects/:p/envs/:e/postgres", (req, res) => job(res, () => S.addPostgres(req.params.p, req.params.e, req.body.name || "postgres")));
 app.post("/api/projects/:p/envs/:e/services", (req, res) => {
@@ -41,7 +44,11 @@ app.post("/api/projects/:p/envs/:e/services/:s/sql", async (req, res) => {
   }
 });
 app.post("/api/projects/:p/envs/:e/fork", (req, res) =>
-  job(res, () => S.forkEnv(req.params.p, req.params.e, req.body.name, { branch: req.body.branch || undefined }))
+  job(
+    res,
+    () => S.forkEnv(req.params.p, req.params.e, req.body.name, { branch: req.body.branch || undefined }),
+    (env) => ({ name: env.name, forkSeconds: env.forkSeconds, readySeconds: env.readySeconds })
+  )
 );
 app.delete("/api/projects/:p/envs/:e", (req, res) => job(res, () => S.deleteEnv(req.params.p, req.params.e)));
 let refreshInFlight;
