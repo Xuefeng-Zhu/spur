@@ -116,11 +116,17 @@ export async function closeTransport(sb) {
   if (sb) await sb.processes?.disconnect().catch(() => {});
 }
 
-export async function assertCapacity(needed) {
-  if (needed === 0) return;
+export async function availableSlots() {
   const limit = Number(process.env.SPUR_SANDBOX_LIMIT || 5);
   if (!Number.isInteger(limit) || limit < 1) throw new Error("SPUR_SANDBOX_LIMIT must be a positive integer");
   const active = (await archil.listSandboxes()).filter((sb) => !INACTIVE.has(sb.status)).length;
+  return Math.min(limit, 20) - active;
+}
+
+export async function assertCapacity(needed) {
+  if (!needed) return;
+  const limit = Math.min(20, Number(process.env.SPUR_SANDBOX_LIMIT || 5));
+  const active = limit - await availableSlots();
   if (active + needed > limit) {
     throw new Error(`Sandbox capacity: ${active}/${limit} slots used, ${needed} more required`);
   }
@@ -449,7 +455,7 @@ export async function deployApp(p, e, name, source, checked = false, options = {
     if (prior?.snapshotId) {
       log(ctx, "Restoring app checkpoint · " + (prior.sha || prior.id).slice(0, 8));
       sb = await sandboxOf({ sandboxId: prior.snapshotId });
-      Object.assign(deploy, { sha, message: prior.message, snapshotId: prior.snapshotId });
+      Object.assign(deploy, { sha, message: prior.message, snapshotId: env.qa ? undefined : prior.snapshotId });
       Object.assign(candidate, { port: prior.port, docker: prior.docker });
     } else {
       if (source.repo && !checked) await checkRepo(source);
@@ -635,14 +641,14 @@ export async function forkEnv(p, from, to, opts = {}) {
   const e = resourceName(to);
   if (proj.envs[e]) throw new Error(`environment ${e} exists`);
   const services = Object.values(src.services);
-  for (const svc of services) if (svc.source?.repo)
+  for (const svc of services) if (svc.source?.repo && !opts.qa)
     await checkRepo({ ...svc.source, branch: opts.branch || svc.source.branch });
   if (!services.length || services.some((s) => !s.sandboxId || s.status !== "running")) {
     throw new Error("Deploy all services before forking this environment");
   }
   await assertCapacity(services.length);
   const t0 = Date.now();
-  const env = (proj.envs[e] = { name: e, pr: opts.pr, relay: opts.relay || undefined, forkedFrom: from, createdAt: now(), status: "forking", services: {} });
+  const env = (proj.envs[e] = { name: e, qa: opts.qa, pr: opts.pr, relay: opts.relay || undefined, forkedFrom: from, createdAt: now(), status: "forking", services: {} });
   save();
   const ctxFor = (s) => ({ project: p, env: e, service: s, deployId: id() });
   const children = [];
@@ -669,9 +675,9 @@ export async function forkEnv(p, from, to, opts = {}) {
       const ts = Date.now();
       // A production web clone would inherit the dashboard, its secrets and
       // a running tunnel to the parent. Public forks start with clean compute.
-      const clean = (opts.relay || s.source?.repo) && s.type === "app";
+      const clean = (opts.qa || opts.relay || s.source?.repo) && s.type === "app";
       if (clean) {
-        if (!s.source?.repo) {
+        if (!s.source?.repo && !opts.qa) {
           if (!opts.dir) throw Error("A clean app source is required");
           copy.source = { dir: opts.dir };
           copy.vars = src.relay && s.vars?.BANNER ? { BANNER: s.vars.BANNER } : {};
@@ -694,11 +700,11 @@ export async function forkEnv(p, from, to, opts = {}) {
       }
       if (sb.status !== "running") throw new Error(`${s.name} fork is ${sb.status}`);
       copy.forkSeconds = +((Date.now() - ts) / 1000).toFixed(1);
-      if ((opts.relay || proj.repository) && s.type === "postgres") {
+      if ((opts.qa || opts.relay || proj.repository) && s.type === "postgres") {
         copy.password = randomBytes(24).toString("hex");
         await run(sb, ctxFor(s.name), `gosu postgres psql -X -v ON_ERROR_STOP=1 -c "$Q"`, {
           label: "isolate preview credentials",
-          env: { Q: `ALTER ROLE ${copy.user || "postgres"} PASSWORD '${copy.password}';` + (proj.repository ? "" : `
+          env: { Q: `ALTER ROLE ${copy.user || "postgres"} PASSWORD '${copy.password}';` + (proj.repository || opts.qa ? "" : `
             ALTER ROLE spur_demo_reader NOLOGIN PASSWORD NULL;
             GRANT INSERT, UPDATE, DELETE ON public.notes TO spur_demo_reader;
             GRANT USAGE ON SEQUENCE public.notes_id_seq TO spur_demo_reader;`) },
@@ -750,6 +756,16 @@ async function finishFork(p, from, e, opts, env, forked, ctxFor, t0) {
       .filter((f) => f.copy.type === "app")
       .map(async ({ copy, sb }) => {
         const ctx = ctxFor(copy.name);
+        if (opts.qa) {
+          const original = getEnv(p, from).services[copy.name];
+          const release = original.deploys?.find(d => d.status === "success");
+          if (!release?.snapshotId && !copy.source?.repo && !copy.source?.dir) throw Error("No clean QA source");
+          await deployApp(p, e, copy.name, copy.source, true, {
+            trigger: "QA", sha: release?.sha,
+            prior: release?.snapshotId ? { ...release, savedVars: original.vars } : undefined,
+          });
+          return;
+        }
         if (copy.source?.repo || opts.dir) {
           if (opts.branch) copy.source = { ...copy.source, branch: opts.branch };
           await deployApp(p, e, copy.name, copy.source, true, { trigger: opts.pr ? "PR" : "manual" });
@@ -866,12 +882,21 @@ export async function applyEvent(id, event, signed = false) {
   }
   if (!validSha(sha)) throw Error("Invalid PR commit");
   const pr = { number, sha, updatedAt: now(), title: String(event.title || "").slice(0, 160), url: p.repository.repo + "/pull/" + number };
-  if (!env) return forkEnv(id, "production", name, { relay: p.relay, pr });
-  if (env.pr.sha === sha) {
+  if (!env) await forkEnv(id, "production", name, { relay: p.relay, pr });
+  else if (env.pr.sha === sha) {
     if (env.pr.title !== pr.title) { env.pr.title = pr.title; save(); }
     return;
+  } else {
+    env.pr = pr;
+    save();
+    await deployApp(id, name, "web", undefined, false, { sha, trigger });
   }
-  env.pr = pr;
-  save();
-  await deployApp(id, name, "web", undefined, false, { sha, trigger });
+  if (process.env.SPUR_QA_AUTO !== "0") await qa(id, name).catch(() => console.warn("QA unavailable", id, name));
+  return p.envs[name];
+}
+
+export async function qa(project, env, options) {
+  readState();
+  const { startQa } = await import("./qa.js");
+  return startQa({ listProjects: () => state.projects, save, availableSlots, sql, forkEnv, serviceLogs, deleteEnv }, project, env, options);
 }

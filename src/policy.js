@@ -44,6 +44,7 @@ export function validate({ action, env, data }, envs) {
       target.services?.web?.deploys?.some(d => d.id === data.id && d.status === "success" && d.checkpoint)) return;
   if (action === "delete" && only()) return;
   if (expires(target) <= Date.now()) return "Preview expired";
+  if (action === "qa" && only()) return;
   if (action === "redeploy" && only()) return;
   if (action === "vars" && only("vars") && data.vars && Object.keys(data.vars).length === 1 &&
       Object.hasOwn(data.vars, "BANNER") && (data.vars.BANNER === null ||
@@ -85,6 +86,7 @@ export function validateJob(job, projects) {
       current.services.web?.deploys?.some(d => d.id === data.id && d.status === "success" && d.sha)) return;
   if (action === "delete" && (owned(current) || current.pr) && only()) return;
   if (expires(target) <= Date.now()) return "Project expired";
+  if (action === "qa" && only() && (owned(current) || current.pr && /^pr-\d+$/.test(env))) return;
   if (action === "fork" && only("name", "branch") && preview(data.name))
     return repoError({ repo: target.repository.repo, branch: data.branch });
   if (action === "redeploy" && only()) return;
@@ -100,12 +102,12 @@ export function validateJob(job, projects) {
 }
 
 // Count pending reservations once, including while services are still appearing.
-export function capacity(projects, pending) {
+export function demoAvailable(projects, pending = []) {
   const used = new Map();
   const add = (p, e, count) => used.set(p + "/" + e, count);
   for (const p of Object.values(projects)) {
     for (const env of Object.values(p.envs)) {
-      if (p.id === "guestbook" && owned(env)) add(p.id, env.name, 2);
+      if (p.id === "guestbook" && (owned(env) || env.qa)) add(p.id, env.name, 2);
       if (visitor(p)) add(p.id, env.name, Math.max(p.postgres ? 2 : 1, Object.keys(env.services).length));
     }
   }
@@ -113,6 +115,10 @@ export function capacity(projects, pending) {
     if (action === "create") add(project, "production", data.postgres ? 2 : 1);
     if (action === "fork") add(project, data.name, project === "guestbook" || projects[project]?.postgres ? 2 : 1);
   }
-  if ([...used.values()].reduce((sum, n) => sum + n, 0) > 8)
+  return 8 - [...used.values()].reduce((sum, n) => sum + n, 0);
+}
+
+export function capacity(projects, pending) {
+  if (demoAvailable(projects, pending) < 0)
     return "Demo slots busy. Eight sandboxes are shared across projects and previews.";
 }

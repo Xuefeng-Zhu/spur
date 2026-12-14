@@ -1,5 +1,14 @@
 # Spur status
 
+## Parallel QA verification · December 14, 2026
+
+**The original public URL still serves the earlier UI and API.** That dashboard runs inside the protected guestbook production web sandbox. Updating its assets or restarting its server would modify that sandbox. The local worker was restarted with `scripts/start-worker.sh` and verified online at the original URL. Worker changes alone cannot add a tab or route to the hosted dashboard.
+
+- `npm test` passed 22 offline tests. The dashboard production build passed. Coverage includes invalid plans, fallback, capped workers, cleanup after partial provisioning and execution errors, hints, and relay permissions.
+- `node scripts/verify-qa.mjs` deployed a disposable GitHub project from `Xuefeng-Zhu/spur` at `63b361ae`, root `examples/guestbook`, with Postgres. One seeded note survived unchanged. Three parallel Mistral scenarios passed in 36.2 s wall time including planning and teardown. HTTP 200 took 20.7 s, browser submission and growth from 1 to 2 took 22.3 s, and deleting one row then verifying zero took 13.9 s. All three captured screenshots. Two earlier smoke runs took 14.9 s and 14.4 s while diagnosing the SDK’s change to the global HTTP dispatcher. The planner now uses an explicit environment proxy.
+- A temporary Archil HTTPS dashboard served the updated build and relay API. Chromium forked guestbook production into `demo-qa-9437` in 23.1 s, clicked **QA → Run QA**, and observed three simultaneous forks. Mistral planned a home check, a browser form submission and deletion with a zero-count assertion. All passed in 50.9 s engine time, 56.9 s click to verdict. The screenshots show 3, 4 and 0 notes. Local files are `design-shots/public-qa-{running,results,screenshot}.png`.
+- Deleted the temporary dashboard, projects, preview and QA forks. Account inventory returned to 12 entries with no test sandboxes. Only guestbook production and pr-1 remained in Spur. No live PR event or live failure hint was exercised. GitHub has no write path here.
+
 ## Live demo
 
 [Open the public dashboard](https://4400-agrhlpa45f275dcilyh2k6fsuq.prod-aws-us-east-1-green.archil.app). The production web sandbox runs `spur-demo` on port 4400 alongside the existing `web` and `db-tunnel` services. Only the public server modules, private fallback snapshot, demo manifest and dashboard build are uploaded. The Archil SDK and its credential stay local.

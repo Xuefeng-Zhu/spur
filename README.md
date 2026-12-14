@@ -52,6 +52,32 @@ Use sample data only. Anyone can inspect logs, edit variables, fork or delete a 
 
 The local relay worker keeps Archil credentials off the public dashboard and out of app sandboxes. If the worker disconnects, only the two protected environments remain visible in read-only mode. See [operations and verification](STATUS.md).
 
+## Spur QA: parallel test scenarios on forks
+
+Open an environment and choose **QA → Run QA**. Watch forks appear on the service canvas. Each card shows steps, expectations, timing, a screenshot and logs. Opening or syncing a linked PR runs QA after a successful preview deployment. The deployment and PR preview display the verdict. Spur’s GitHub integration has read-only access.
+
+```sh
+source devenv.sh
+export PATH="$PWD/bin:$PATH"
+export SPUR_PROJECT=my-project
+spur qa pr-42 --scenarios 3
+spur qa pr-42 --no-llm
+```
+
+The CLI exits nonzero on failure. The operator endpoint accepts `POST /api/projects/:project/envs/:env/qa` with optional JSON `{"scenarios":3,"llm":false}`. The scenario limit is 1–6, default 4. A QA-enabled public server accepts an empty object on visitor-owned `demo-*` and managed `pr-*` previews only, with three requests per IP per hour and up to three scenarios per manual run. See [deployment status](STATUS.md) for the hosted version.
+
+Spur reads the home page with GET, extracts links and form fields, and queries the PostgreSQL schema in a read-only transaction. It sends those descriptions, service names, detected runtime and a README excerpt to Mistral’s `zai-glm-5-3-flash` through the workspace proxy. No API key is configured in Spur. Invalid plans get one retry. Built-in smoke tests then check HTTP, form submissions and row growth where applicable. They assume the submitted value appears on the page and count rows in notes or the first discovered table.
+
+Each scenario gets a separate `qa-<run>-<n>` environment. Archil branches Postgres memory and disk copy-on-write. Spur starts the app from its checkpoint before database wiring when available, rotates the fork’s database credentials and connects to the new database. Tests support same-origin HTTP GETs, Chromium navigation and form submission, and table counts or deletes on the fork. **External services configured by app code or variables are not cloned.** Use trusted apps, test credentials and synthetic data. Screenshots and logs can include application data.
+
+Up to three scenarios run concurrently. Spur divides free slots by services per environment and queues the rest. A web app with PostgreSQL needs six free slots for three simultaneous forks. Each worker removes its fork before taking more work. Private state retains ten runs per environment. The public relay sends the latest run.
+
+- Set `SPUR_QA_AUTO=0` to disable automatic PR checks or `SPUR_QA_LLM=0` to disable model calls.
+- Set `SPUR_QA_HINTS=1` to send failed test details and a short log excerpt to Mistral for one suggested cause. Hints are off by default. Spur never pushes fixes.
+- QA needs Playwright Chromium. The configured workspace uses `/workspace/work/pw-browsers`. On a fresh machine, run `npx playwright-core install --with-deps chromium` after installing dependencies.
+
+**Measured guestbook run** · Three Mistral scenarios ran in parallel in **36.2 s** including planning and cleanup. Home returned 200, a submitted note increased the count from 1 to 2, and a separate fork deleted its only row and verified zero. The source rows were identical before and after. Chromium on a temporary public dashboard measured **56.9 s** from click to verdict, including **50.9 s** in the engine.
+
 ## Why Archil
 
 Each service runs in its own persistent sandbox. A sandbox fork snapshots the running machine's memory and branches its root disk copy-on-write. PostgreSQL already stores its data and WAL on that disk, so a preview starts with the source data without a dump and restore. For GitHub projects, Spur forks the database and connects a clean app build to the preview database. [Archil sandbox forks](https://docs.archil.com/compute/sandboxes/introduction#forking-a-sandbox)
@@ -82,7 +108,7 @@ Archil gives each exposed service a TLS endpoint. The web app gets a shareable H
 
 ## Quickstart
 
-Use Node.js 22 or newer and `tar`. Supply `ARCHIL_API_KEY` through your shell environment or secret manager. In the provided proxy/CA workspace, the key is injected on the wire. Run `source devenv.sh` before every Node.js invocation there and keep the preinstalled patched SDK.
+Use Node.js 22.19 or newer and `tar`. Supply `ARCHIL_API_KEY` through your shell environment or secret manager. In the provided proxy/CA workspace, the key is injected on the wire. Run `source devenv.sh` before every Node.js invocation there and keep the preinstalled patched SDK.
 
 In the configured workspace use the existing dependencies.
 

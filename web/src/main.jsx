@@ -4,6 +4,7 @@ import { Database, GitBranch, Globe, Plus, Trash2, X, Play, Terminal, Boxes, Git
 import { demoName, owned } from "../../src/policy.js";
 import { repoError, projectId } from "../../src/repository.js";
 import { toast } from "sonner";
+import { QA, Verdict } from "./components/QA";
 import { Canvas, Dot, serviceStatus } from "./components/Canvas";
 import { Timeline, time } from "./components/Timeline";
 import { Button } from "./components/ui/button";
@@ -145,7 +146,8 @@ function App() {
   const canFork = (!demo || state.online) && env?.status !== "forking" &&
     services.length > 0 && services.every(s => s.status === "running") &&
     (!project.repository || env.services.web);
-  const fork = demo && !project?.relay && !owned(env) ? project?.envs["pr-1"] : env?.forkedFrom ? env : Object.values(project?.envs || {}).filter(e => e.forkedFrom === env?.name && e.readySeconds != null).at(-1);
+  const qa = env?.qaRuns?.[0];
+  const fork = demo && !project?.relay && !owned(env) ? project?.envs["pr-1"] : env?.forkedFrom ? env : Object.values(project?.envs || {}).filter(e => !e.qa && e.forkedFrom === env?.name && e.readySeconds != null).at(-1);
   return (
     <div className="workspace">
       <header className="topbar">
@@ -156,7 +158,7 @@ function App() {
           <span className="slash">/</span>
           <Picker label="Project" onNew={!demo || state.online ? newProject : undefined} value={project.id} items={projects} icon={<Layers3/>} onChange={id => {setPid(id); selectEnv("production");}}/>
           <span className="slash">/</span>
-          <Picker label="Environment" value={env.name} items={Object.values(project.envs)} icon={<GitBranch/>} onChange={selectEnv}/>
+          <Picker label="Environment" value={env.name} items={Object.values(project.envs).filter(e => !e.qa)} icon={<GitBranch/>} onChange={selectEnv}/>
         </>}
         <div className="ml-auto"/>
         {demo && <Badge variant="outline" className="demo-badge">{state.online ? <>Public demo<span> · previews auto-delete after 30 min</span></> : <>Control plane offline<span> · read-only</span></>}</Badge>}
@@ -193,10 +195,23 @@ function App() {
               </div>
             </div>
 
-            <Canvas demo={demo} services={services} selected={selected} onSelect={setSelected} />
+            <Canvas forks={qa?.scenarios.filter(s => ["forking","running"].includes(s.status))} demo={demo} services={services} selected={selected} onSelect={setSelected} />
+            <Tabs key={project.id+"/"+env.name} defaultValue="overview" className="env-tabs">
+              <TabsList variant="line" aria-label="Environment views">
+                <TabsTrigger value="overview">Overview</TabsTrigger>
+                <TabsTrigger value="qa">QA</TabsTrigger>
+              </TabsList>
+              <Verdict status={env.services.web?.deploys?.find(d => d.status === "success")?.qaStatus}/>
+              <TabsContent value="qa">
+                <QA env={env} allowed={!demo || !locked && (owned(env) || !!env.pr)}
+                  submit={() => api("POST", `/api/projects/${project.id}/envs/${env.name}/qa`, {})}/>
+              </TabsContent>
+              <TabsContent value="overview">
             {project.repository && <BuildStatus project={project} env={env} logs={logs} demo={demo}/>}
             {!project.repository && (env.error || env.status === "failed") && <p className="workspace-error" role="alert">{env.error || (demo ? "Health check failed" : "Fork failed")}</p>}
             {fork?.readySeconds != null && <Timeline fork={fork} selectEnv={selectEnv}/>}
+              </TabsContent>
+            </Tabs>
             {project.repository && !env.forkedFrom && <div className="environment-footer">
               <button className="btn-ghost" disabled={locked} onClick={async () => {
                 if (!confirm(`Delete ${project.id}, all previews and their data?`)) return;
@@ -307,6 +322,7 @@ function BuildStatus({ project, env, demo, logs }) {
           {linking ? <Loader2 size={14} className="animate-spin"/> : project.linked ? <Dot status="running"/> : <Github size={14}/>}
           {project.linked ? (demo ? "Linked · polling" : "Linked · disconnect") : "Link GitHub"}
         </button>}
+      {env.pr && <Verdict status={latest?.qaStatus}/>}
       {latest?.docker && <Badge variant="outline">Dockerfile</Badge>}
       {!live && web?.url && web.status === "deploying" && <a className="text-link" href={"https://" + web.url} target="_blank" rel="noreferrer">Open previous app ↗</a>}
       {live && latest?.status === "failed" && <strong className="text-red-300">Build failed · previous app live</strong>}
@@ -402,6 +418,7 @@ function Deployments({ project, svc, env, logs, disabled, rollback }) {
             <p className="truncate" title={d.message}>{d.message || d.source} {d.note}</p>
             <div className="flex flex-wrap gap-x-2 text-xs text-zinc-400">
               <code title={d.sha}>{d.sha?.slice(0, 8) || d.id}</code>
+              <Verdict status={d.qaStatus}/>
               <span>{d.trigger || "manual"}</span>
               <time title={d.startedAt}>{new Date(d.startedAt).toLocaleString()}</time>
               <span>{d.seconds != null ? time(d.seconds) : d.status}</span>

@@ -111,6 +111,7 @@ function ServiceNode({ id, data: { vertical } }) {
       ) : (
         <Handle type="target" position={vertical ? Position.Top : Position.Left} />
       )}
+      {id === "web" && <Handle id="qa" type="source" position={Position.Left}/>}
       <Card svc={svc} demo={demo} active={selected === id} onClick={() => onSelect(id)} />
     </>
   );
@@ -131,7 +132,13 @@ function Tunnel(props) {
   );
 }
 
-const nodeTypes = { service: ServiceNode };
+function ForkNode({data}) {
+  return <div className="qa-node">
+    <Handle type="target" position={Position.Right}/>
+    <Dot status="deploying"/>{data.fork}
+  </div>;
+}
+const nodeTypes = { service: ServiceNode, qa: ForkNode };
 const edgeTypes = { tunnel: Tunnel };
 const fit = { padding: 0.1, maxZoom: 1 };
 
@@ -156,7 +163,7 @@ function Zoom() {
   );
 }
 
-export function Canvas({ demo, services, selected, onSelect }) {
+export function Canvas({ forks = [], demo, services, selected, onSelect }) {
   const [vertical, setVertical] = useState(window.innerWidth < 820);
   const [flow, setFlow] = useState(null);
   const ref = React.useRef(null);
@@ -191,6 +198,10 @@ export function Canvas({ demo, services, selected, onSelect }) {
         markerEnd: { type: MarkerType.ArrowClosed, color: "#8396ac", width: 16, height: 16 },
       }))
     : [];
+  forks.forEach(({fork}, i) => {
+    nodes.push({ id:fork, type:"qa", position:{x:-300,y:56+(i-(forks.length-1)/2)*92}, data:{fork} });
+    edges.push({id:fork,source:"web",sourceHandle:"qa",target:fork,animated:true});
+  });
   return (
     <div ref={ref} className="service-canvas">
       <ServiceContext.Provider value={{ services, selected, onSelect, demo }}>

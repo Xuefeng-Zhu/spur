@@ -864,3 +864,35 @@ textarea.input {
 .deploy-list code { color: var(--blue); }
 .deploy-list .btn-ghost { font-size: 12px; border: 1px solid var(--border); }
 .log-line time { flex-shrink: 0; }
+
+.env-tabs {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  border-top: 1px solid var(--border);
+  gap: 0 14px;
+}
+.env-tabs > [role="tablist"] { margin: 6px 0 6px clamp(12px, 2vw, 28px); }
+.env-tabs > [role="tabpanel"] { grid-column: 1 / -1; min-width: 0; }
+.qa { padding: 16px clamp(16px, 2.3vw, 32px) 22px; border-top: 1px solid var(--border); }
+.qa-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr)); gap:14px; }
+.qa-card, .qa-node {
+  background: #191c20;
+  border: 1px solid #35393f;
+  border-radius: 12px;
+  padding: 16px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.qa-card { margin-top:16px; min-width:0; }
+.qa-card ol, .qa-card pre { font:12px/1.7 var(--font-mono); color:#bdc6d1; margin:12px 0; white-space:pre-wrap; }
+.qa-card p, .qa-card details { font-size:13px; margin-top:6px; }
+.qa-state, .qa-verdict { color:#a2ceff; font-size:12px; text-transform:capitalize; }
+[data-result="pass"] { color:#74deb1; }
+[data-result="fail"] { color:#ff969b; }
+.qa-meta, .qa-node { display:flex; align-items:center; gap:6px; color:#a8b2be; font-size:12px; }
+.qa-node { font:15px var(--font-mono); color:#a2ceff; gap:10px; }
+.qa-card .qa-meta { margin-top:6px; }
+.qa-card summary { cursor:pointer; color:#a8b2be; }
+.qa-shot { width:100%; height:118px; margin:14px 0 4px; background:#101118; border-radius:6px; overflow:hidden; }
+.qa-shot img { width:100%; height:100%; object-fit:cover; object-position:top; }

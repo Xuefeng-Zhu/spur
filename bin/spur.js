@@ -9,6 +9,7 @@ const usage = `Usage: spur <command>
 
   init --repo <url> [--branch <ref>] [--root <dir>] [--postgres]
   up [dir]            Deploy a local app and Postgres (default: current directory)
+  qa <env> [--scenarios N] [--no-llm]   Test in disposable forks
   fork <env> <name>   Fork all services and data into a preview environment
   envs                List environments and live service status
   logs <env> <svc>    Show recent service logs
@@ -83,6 +84,17 @@ async function up(dir) {
 async function main() {
   if (!command || command === "--help" || command === "-h" || command === "help") {
     console.log(usage);
+    return;
+  }
+  if (command === "qa") {
+    const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { scenarios: {type:"string"}, "no-llm": {type:"boolean"} } });
+    if (positionals.length !== 1) throw Error("Expected one environment");
+    const run = await engine.withStateWrite(() => engine.qa(projectForCommand().id, positionals[0], {
+      limit: Number(values.scenarios ?? 4), llm: values["no-llm"] ? null : undefined,
+    }));
+    for (const test of run.scenarios) console.log(test.status, test.fork, test.title, test.reason || "", seconds(test.seconds));
+    console.log(run.status, run.planner, run.id, seconds(run.seconds));
+    if (run.status !== "pass") process.exitCode = 1;
     return;
   }
   if (command === "init") {

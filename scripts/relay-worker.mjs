@@ -11,7 +11,7 @@ const guestbookId = "guestbook";
 const source = { dir: "examples/guestbook" };
 const base = new URL(process.env.SPUR_PUBLIC_URL);
 if (base.protocol !== "https:" || base.username || base.password) throw Error("HTTPS required");
-const token = readFileSync(".spur/relay-token", "utf8").trim();
+const token = readFileSync(process.env.SPUR_RELAY_TOKEN_FILE || ".spur/relay-token", "utf8").trim();
 if (!/^[a-f0-9]{64}$/.test(token)) throw Error("Invalid relay configuration");
 // Linux abstract socket is released even after SIGKILL.
 const lock = createServer(socket => socket.destroy());
@@ -72,7 +72,7 @@ function snapshot() {
 function snapshotEnvs(p) {
   const visible = {};
   for (const env of Object.values(p.envs)) {
-    if (!visibleEnv(p, env)) continue;
+    if (env.qa || !visibleEnv(p, env)) continue;
     const { name, createdAt, forkedFrom, forkSeconds, readySeconds, relay } = env;
     const services = {};
     for (const key of ["web", "postgres"]) {
@@ -87,14 +87,14 @@ function snapshotEnvs(p) {
         vars: visitor(p) ? svc.vars : relay && svc.vars?.BANNER ? { BANNER: "••••" } : {},
         runtimeLogs: runtime.get(cache) || "",
         logs: visitor(p) ? tail(p.id, name, key) : progress.get(name + "/" + key) || [],
-        deploys: svc.deploys?.map(({ id, status, startedAt, finishedAt, seconds, trigger, sha, message, docker, checkpoint }) =>
-          ({ id, status, startedAt, finishedAt, seconds, trigger, sha, message, docker, checkpoint, source: visitor(p) ? p.repository.repo.slice("https://github.com/".length) : "guestbook" })),
+        deploys: svc.deploys?.map(({ id, status, startedAt, finishedAt, seconds, trigger, sha, message, qaStatus, docker, checkpoint }) =>
+          ({ id, status, startedAt, finishedAt, seconds, trigger, sha, message, qaStatus, docker, checkpoint, source: visitor(p) ? p.repository.repo.slice("https://github.com/".length) : "guestbook" })),
       };
     }
     const status = ["forking", "deleting", "failed"].includes(env.status) ? env.status :
       Object.values(services).find(s => (s.sandboxStatus || s.status) !== "running")?.sandboxStatus ||
       Object.values(services).find(s => s.status !== "running")?.status || "running";
-    visible[name] = { pr: env.pr, name, createdAt, forkedFrom, forkSeconds, readySeconds, relay, services, status };
+    visible[name] = { qaRuns: env.relay ? env.qaRuns?.slice(0, 1) : undefined, pr: env.pr, name, createdAt, forkedFrom, forkSeconds, readySeconds, relay, services, status };
   }
   return visible;
 }
@@ -107,7 +107,7 @@ async function refresh() {
   for (const key of runtime.keys()) if (!ids.has(key)) runtime.delete(key);
   for (const key of progress.keys()) if (!engine.listProjects().guestbook.envs[key.split("/")[0]]) progress.delete(key);
   for (const p of projects) for (const env of Object.values(p.envs)) {
-    if (!visibleEnv(p, env)) continue;
+    if (env.qa || !visibleEnv(p, env)) continue;
     for (const svc of Object.values(env.services)) {
       if (svc.status !== "running" || svc.sandboxStatus !== "running") continue;
       tasks.push((async () => {
@@ -175,6 +175,7 @@ async function execute(job) {
     const { name, forkSeconds, readySeconds } = await engine.forkEnv(project, env, data.name, { relay: true, ...(guestbook ? source : { branch: data.branch }) });
     return { name, forkSeconds, readySeconds };
   }
+  if (action === "qa") await engine.qa(project, env, {limit: 3});
   if (action === "link") await engine.setLink(project, data.enabled);
   if (action === "rollback") await engine.rollback(project, env, "web", data.id);
   if (action === "delete") await engine.deleteEnv(project, env);
@@ -240,7 +241,7 @@ for (;;) {
     busy = false;
     await post("push", { state: snapshot() });
     const job = await post("poll", {});
-    if (job.id && ["github","link","rollback","create","remove","fork","redeploy","delete","vars","sql"].includes(job.action)) {
+    if (job.id && ["qa","github","link","rollback","create","remove","fork","redeploy","delete","vars","sql"].includes(job.action)) {
       busy = true;
       const result = await handle(job);
       await post("push", { id: job.id, result, state: snapshot() });

@@ -55,7 +55,7 @@ export function install(app) {
     if (token.length < 32 || supplied.length !== expected.length || !timingSafeEqual(supplied, expected))
       return res.sendStatus(401);
     next();
-  }, express.json({ limit: "512kb" }));
+  }, express.json({ limit: "3mb" }));
   let secrets = {};
   const owner = id => createHmac("sha256", token).update("owner/" + id).digest("base64url");
   function queueJob(job) {
@@ -146,6 +146,7 @@ export function install(app) {
         if (busy) return deny(busy, 429);
         if (limit(req, res, action, action === "create" ? 2 : 3, 3600000)) return;
       }
+      if (action === "qa" && limit(req, res, "qa", 3, 3600000)) return;
       const cookie = "spur-" + project;
       if (action === "link" && !req.get("cookie")?.split(/;\s*/).includes(cookie + "=" + owner(project)))
         return deny("Only the browser that created this project can change its GitHub link.");
@@ -159,6 +160,7 @@ export function install(app) {
   app.post("/api/projects/:project/link", submit("link"));
   app.post(base + "/services/web/rollback", submit("rollback"));
   app.delete("/api/projects/:project", submit("remove"));
+  app.post(base + "/qa", submit("qa"));
   app.post(base + "/fork", submit("fork"));
   app.delete(base, submit("delete"));
   app.post(base + "/services/web/redeploy", submit("redeploy"));

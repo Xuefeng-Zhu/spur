@@ -53,6 +53,8 @@ if (!demo) {
   app.post("/api/projects/:p/envs/:e/services/:s/rollback", (req, res) =>
     job(res, () => S.rollback(req.params.p, req.params.e, req.params.s, req.body.id)));
   app.delete("/api/projects/:p", (req, res) => job(res, () => S.deleteProject(req.params.p)));
+  app.post("/api/projects/:p/envs/:e/qa", (req, res) =>
+    job(res, () => S.qa(req.params.p, req.params.e, { limit: req.body?.scenarios, llm: req.body?.llm === false ? null : undefined }), run => run));
   app.post("/api/projects/:p/envs/:e/postgres", (req, res) => job(res, () => S.addPostgres(req.params.p, req.params.e, req.body.name || "postgres")));
   app.post("/api/projects/:p/envs/:e/services", (req, res) => {
     const { name, repo, branch, rootDir, dir } = req.body;
@@ -104,7 +106,12 @@ app.get("/api/events", (req, res) => {
   const count = streams.get(ip) || 0;
   if (count >= 6 || S.bus.listenerCount("state") >= 64) return res.sendStatus(429);
   streams.set(ip, count + 1);
-  const write = chunk => { if (!res.write(chunk)) res.destroy(); };
+  // A single screenshot can exceed the stream high-water mark. Allow
+  // normal backpressure but disconnect clients that accumulate snapshots.
+  const write = chunk => {
+    if (res.writableLength > 4 * 1024 * 1024) res.destroy();
+    else res.write(chunk);
+  };
 
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
   const send = (type, data) => write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
