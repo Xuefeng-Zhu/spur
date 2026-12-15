@@ -2,6 +2,10 @@
 
 Spur is a Railway-style PaaS built on Archil. Deploy a web app and PostgreSQL from the CLI, manage both from a service canvas, and fork the whole environment into a writable preview with real data.
 
+**Live demo:** https://4400-agrhlpa45f275dcilyh2k6fsuq.prod-aws-us-east-1-green.archil.app  
+**Demo videos:** [Full walkthrough (2:56)](https://youtu.be/nbCjVGj4DvU) · [Intro (2:02)](https://youtu.be/LYEbTlHJF2g)  
+**Built for** the Archil Holiday Hackathon ([post](https://x.com/frankzhu94/status/2132609387714035735)) #ArchilHolidayHack
+
 ## New project from GitHub
 
 Open the [public dashboard](https://4400-agrhlpa45f275dcilyh2k6fsuq.prod-aws-us-east-1-green.archil.app). Choose **guestbook → New project** in the top bar. On an empty local dashboard, select **New project** directly.
